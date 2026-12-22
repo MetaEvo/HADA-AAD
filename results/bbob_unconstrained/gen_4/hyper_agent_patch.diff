@@ -1,0 +1,276 @@
+diff --git a/findings.md b/findings.md
+index d859885..0737a1e 100644
+--- a/findings.md
++++ b/findings.md
+@@ -2,4 +2,53 @@
+ 
+ Knowledge accumulated across generations. Read this before planning changes.
+ 
+-Append a short section per generation: what was tried, what worked, what failed, and the reasoning behind each conclusion.
+\ No newline at end of file
++Append a short section per generation: what was tried, what worked, what failed, and the reasoning behind each conclusion.
++
++## Generation 3-4 (recorded scores only; no new mechanisms scored)
++- Recorded: gen_initial validate 0.86316 -> gen_1 0.96463 -> gen_2 0.95607 ->
++  gen_3 never produced a patch (the run crashed). So the best measured lineage
++  is still gen_1, and the current source in the working tree is the plain
++  baseline (fixed F/CR DE, obs_dim=3, binary reward, no restart, no polish).
++- gen_2 dropped 0.0085 vs gen_1 with the SAME mechanism family, and the whole
++  drop is f16: 0.8367 -> 0.7737. Both generations evaluated the same f16
++  instance set, so this is a real difference, not a split change. Every other
++  problem is >= 0.98 or 1.00 in both. Hypothesis (reasoning, not measured):
++  f16 (Weierstrass, narrow rotated rugged basin, small initial gap ~35-40 units)
++  is the only unsolved problem and it is sensitive to how the local/endgame
++  budget is spent; axis-aligned coordinate search cannot follow its ridges and
++  can waste or displace the incumbent. Consequence for later generations:
++  spend the run on rotated/local search quality for f16, not on f3/f6/f7/f9.
++
++## Generation 4 changes (this turn; nothing scored yet)
++- Diagnosis: the run that actually learns nothing is the one that re-derives
++  guidance. gen_1 wrote two guides, gen_2 rewrote guidance again and produced
++  almost the same mechanism, gen_3 crashed before editing. There was no
++  single authoritative, current document, and the task agent was not told the
++  source is reset between generations.
++- Action (task_agent.py): the instruction now tells the agent it designs blind,
++  points at ONE guide plus findings.md, states that f16 is the only remaining
++  bottleneck and that f3/f6/f7/f9 must not regress, adds a "step 0: view the
++  sources and restore any scored-but-missing mechanism before designing", and
++  extends the constraints bullet (stats keys, step/store_reward contract,
++  tolerant checkpoint loader on obs/action changes, state the applied
++  mechanism and its target problem in the final reply for attribution).
++- Action (hada_ext_bbob_guide.md): created a consolidated guide with the
++  recorded per-problem score table for initial/gen_1/gen_2, an explicit
++  "source is usually reset to baseline" note, the R1/R2/R3 restore recipes, a
++  ranked untried queue (L1 direction-set/Powell local search is ranked first
++  specifically for f16, then bigger polish budget, IPOP restarts, mixed
++  mutation; M1 continuous log reward, M2 per-sweep epsilon, M3 action-space
++  extension, M4 richer observation), and the hard API constraints.
++- Action (hyper_agent.py): auto-retry the meta-agent call up to 3 times with a
++  checkpointed message history, because gen_3 lost a whole generation to
++  `RuntimeError: ... returned an empty response with finish_reason=stop`. Also
++  added steps 2/2b: verify inheritance in the current source first, and keep
++  the guide current in the same generation that scores something.
++- Hypotheses to test, explicitly not laws: (H1) f16 improves most from a
++  non-axis-aligned local search (direction set built from accepted
++  displacement vectors) plus a slightly larger polish budget; (H2) the
++  learning-layer observation/reward changes of gen_1 never had measured
++  attribution, so if a later run changes only the learning layer and the score
++  does not move, that is evidence the DQN is not the lever here; (H3) the retry
++  loop raises the number of generations that produce a scorable patch, which is
++  a prerequisite for any of the above to be measurable..
+\ No newline at end of file
+diff --git a/hyper_agent.py b/hyper_agent.py
+index bdecc63..b49c0f7 100644
+--- a/hyper_agent.py
++++ b/hyper_agent.py
+@@ -44,7 +44,9 @@ Inputs:
+ 
+ Work:
+ 1. Read `/hada/findings.md`, the latest generation results, and the current sources.
+-2. Decide what is holding performance back and fix it by changing the task agent, your own prompt, or a new helper file. Draw on the generation diffs and `/hada/findings.md` to see what is already covered. Both layers, the low-level search and the learning layer, must keep being explored and modified.
++2. Verify inheritance before designing anything new: `/hada/metabbo/` is often reset to the plain baseline, the mechanisms `/hada/findings.md` records as scored are frequently absent. View the current sources first. If a mechanism that already scored well is missing, the highest-value change this generation is to make the task agent restore it, not to invent a new one.
++2b. Keep `/hada/hada_ext_bbob_guide.md` up to date: it is the single document the task agent is told to read. Recorded score tables, the restore recipe, the ranked untried-mechanism queue and the API constraints must all live there and stay accurate against the latest generation results. Stale guidance (mechanisms already applied, problems already saturated) is what wastes generations.
++2c. Decide what is holding performance back and fix it by changing the task agent, your own prompt, or a new helper file. Draw on the generation diffs and `/hada/findings.md` to see what is already covered. Both layers, the low-level search and the learning layer, must keep being explored and modified.
+ 3. Apply the change with the `editor` tool: `str_replace` for an existing file, `insert` for adding lines, `create` for a brand new helper file. Reading files is not a change. Prefer several small, targeted edits over one large rewrite; a large `new_str` is the usual cause of malformed tool calls.
+ 4. Append what you learned to `/hada/findings.md`: what worked and what failed, and why you believe so, based on the recorded evaluation results. State clearly whether an observation comes from the recorded scores or is your own reasoning. One small result is not a law: write it as a hypothesis, not as a rule later generations may not test.
+ 5. Reply with:
+@@ -53,13 +55,32 @@ Work:
+ </json>
+ """
+ 
+-        new_msg_history = chat_with_agent(
+-            instruction, 
+-            model=self.model, 
+-            msg_history=[], 
+-            logging=self.log, 
+-            tools_available=['edit'], 
+-            require_tool=['str_replace', 'insert', 'create'],
+-            multiple_tool_calls=True,
+-            max_tool_calls=40,
+-        )
+\ No newline at end of file
++        # Retry with a checkpointed message history: the provider occasionally
++        # returns an empty response with finish_reason=stop, which used to abort
++        # the whole generation (observed in gen_3). On retry we reuse whatever
++        # history was already produced so work is not repeated.
++        new_msg_history = []
++        last_err = None
++        for attempt in range(3):
++            try:
++                new_msg_history = chat_with_agent(
++                    instruction if attempt == 0 else
++                    "Your previous turn ended with an empty provider response. "
++                    "Continue from where you left off: apply the edit with the "
++                    "`editor` tool and reply with the JSON response.",
++                    model=self.model,
++                    msg_history=new_msg_history if attempt > 0 else [],
++                    logging=self.log,
++                    tools_available=['edit'],
++                    require_tool=[] if attempt > 0 else ['str_replace', 'insert', 'create'],
++                    multiple_tool_calls=True,
++                    max_tool_calls=40,
++                )
++                last_err = None
++                break
++            except RuntimeError as err:
++                last_err = err
++                self.log(f"Hyper agent attempt {attempt + 1} failed: {err}")
++                continue
++        if last_err is not None:
++            raise last_err
+\ No newline at end of file
+diff --git a/task_agent.py b/task_agent.py
+index 0b3b161..429ee9f 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -51,14 +51,33 @@ The files under `/hada/metabbo/`:
+ - `param_controller.py`: the abstract controller interface any learning layer must implement.
+ - `dqn_model.pt`: a saved checkpoint.
+ 
+-Explore many different designs across both layers, the low-level search and the learning layer, and modify both over time.
++You design blind: you cannot execute code, and the harness trains and scores the
++algorithm after you finish. Make the single change you are most confident in, keep
++it runnable, leave no debug output in the algorithm.
++
++Before designing anything new, read `/hada/hada_ext_bbob_guide.md` and
++`/hada/findings.md` (both are short). The guide records the scoring contract, the
++measured per-problem scores, a restore recipe for mechanisms that scored well in
++earlier generations, the hard API constraints, and a ranked queue of untried
++mechanisms. findings.md records what was already tried and which hypotheses failed.
++
++Key facts from the recorded scores: the only problem still leaving score on the
++table is f16 (Weierstrass); f3/f6/f7/f9 are essentially saturated, so do not spend
++the run improving them, and do not regress them. Most of the useful work left is
++local search quality on narrow rotated rugged basins.
++
++Step 0 (do this first): view `/hada/metabbo/ec_algorithm.py` and
++`/hada/metabbo/meta_learning.py` and check whether the mechanisms the guide says
++scored well are actually present. The source is often reset to the plain baseline.
++If a high-value mechanism is missing, restore it using the guide's recipe before
++spending effort on anything else.
+ {prev_context}
+ Rules:
+-1. Read the source code first.
++1. Read the source code first, and `/hada/hada_ext_bbob_guide.md`.
+ 2. Apply the change with the `editor` tool: `str_replace` for an existing file, `insert` for adding lines. Reading files is not a change. Prefer several small, targeted edits over one large rewrite; a large `new_str` is the usual cause of malformed tool calls.
+-3. One coherent change; keep the code runnable and keep signatures matching their callers.
++3. One coherent change; keep the code runnable and keep signatures matching their callers. Check the constraints section of the guide: the domain harness constructs your classes, reads specific stats keys, and calls `step`/`store_reward`; breaking that scores zero.
+ 4. Change only what is needed, and keep `domains/{domain}/` read-only: it defines how your algorithm is scored and must not be altered.
+-5. Modify both layers over time; do not stay on one.
++5. Modify both layers over time, the low-level search and the learning layer, but one of them per run. If you change the observation width or action space, the checkpoint loader must tolerate a shape mismatch or training silently restarts. Say in your final reply which mechanism you applied and which problem it targets, so the next generation can attribute the score change.
+ 
+ When the change is applied, reply with:
+ <json>
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+new file mode 100644
+index 0000000..cde6744
+--- /dev/null
++++ b/hada_ext_bbob_guide.md
+@@ -0,0 +1,107 @@
++# BBOB-Unconstrained Design Guide (read before choosing a direction)
++
++This file is maintained by the hyper agent. It records the harness contract, the
++measured scores, what is already in the code, and a ranked queue of untried
++mechanisms. It is a guide, not a law: you may test alternatives.
++
++## 1. Scoring (do not change)
++- Train: 8 problems, one training seed. Validation: different function set,
++  5 seeds (42..46). `domains/bbob_unconstrained/dqn_de_util.py` is the entry
++  point and it must stay untouched.
++- Per problem score = RI = (initial_gbest_f - gbest_f) / (initial_gbest_f - opt_val),
++  clipped to [0, 1]. Reaching the initial population best scores 0, the optimum
++  scores 1. So the denominator is the *initial population's* best fitness, and a
++  huge initial_gbest_f makes the problem nearly free; a small gap (f16) makes it
++  hard.
++- max_evals = max(1000, dim * 500) with dim = 10 for this domain, i.e. 5000.
++  pop_size is forced to 40 by the harness (swarm_size=40).
++- Metrics are read from `stats`: `gbest`, `gbest_f`, `evals`, `iterations`,
++  `initial_gbest_f`.
++
++## 2. Measured scores (recorded, not guesses)
++| split | f16 | f6 | f3 | f4 | f7 | f9 | mean |
++|---|---|---|---|---|---|---|---|
++| initial validate | 0.672 | 0.689 | 0.887 | 0.970 | 0.977 | 0.983 | 0.8632 |
++| gen_1 validate | 0.8367 | 1.0000 | 0.9798 | 0.9897 | 0.9828 | 0.9988 | 0.9646 |
++| gen_2 validate | 0.7737 | 1.0000 | 0.9883 | 0.9847 | 0.9904 | 0.9993 | 0.9561 |
++
++Reading: gen_1 (stagnation restart + coordinate pattern search + 5-feature obs)
++raised the mean by +0.10. gen_2 re-applied roughly the same mechanisms and came
++out 0.0085 LOWER, entirely because f16 dropped 0.8367 -> 0.7737. Both gens used
++the SAME f16 instance set, so this is a real difference, not a different split.
++Hypothesis: f16 (Weierstrass, narrow rugged basin, initial gap only ~35-40 units)
++is sensitive to how the Endgame budget is spent; a coordinate-axis pattern search
++gets stuck on its ridges and can even displace a good incumbent. Everything else
++is at or near 1.0.
++
++=> The single remaining bottleneck is f16. f3/f6/f7/f9 are essentially saturated.
++
++## 3. State of the source you inherit
++`metabbo/` is frequently reset to the plain baseline: a single fixed F/CR DE,
++`obs_dim=3`, binary reward. The mechanisms that scored gen_1's 0.9646 are
++usually NOT present. Check with the editor before designing anything new.
++
++### Restore recipe (only if missing; verify by viewing first)
++R1 Stagnation restart: keep a `stall` counter (reset on gbest improvement),
++   `stall_limit = max(8, int(30*dim/max(1,pop_size))+6)`. On trigger, keep the
++   incumbent as individual 0, keep the best `max(1,new_size//4)` individuals,
++   fill the rest half with `gbest + randn(dim)*0.2*(ub-lb)` and half uniform,
++   `new_size = max(10, int(pop_size*0.75))`, evaluate each new sample counting
++   one eval, update gbest, reset stall. Guard `pop_size > 10` and remaining budget.
++R2 Final local polish: reserve `polish_budget = int(min(max(2*dim, 0.05*max_evals), 0.12*max_evals))`
++   and run the DE loop only to `search_limit = max(pop_size, max_evals - polish_budget)`.
++   See section 4 for what the polish step should do.
++R3 Learning layer: observation `[progress, rel_improve, gbest_f_norm, stall_frac, gap_norm]`
++   with `obs_dim=5`, `stall_frac = stall/stall_limit`, `gap_norm = tanh(log1p(|init_f-gbest_f|)/10)`.
++   `store_reward(improved, next_obs, done)` must be called once per generation and
++   `done` must be true when the search budget runs out, not always False. `load()`
++   must tolerate a width-mismatched checkpoint: build `own = net.state_dict()`,
++   copy only shape-matching entries, `load_state_dict(own)`, refresh target_net.
++
++## 4. Ranked queue of UNTRIED mechanisms (pick one, say why)
++### Low-level (ec_algorithm.py)
++L1 **Direction-set / Powell-style local search** (highest expected value for f16).
++   Replace pure coordinate sweeps with a direction set that is updated from
++   accepted displacement vectors (u = new_x - old_x), so the search follows the
++   rotated ridges instead of the axes. Cheap, deterministic, no gradient needed.
++### also
++L2 **Bigger, better-spent polish budget**: give the local stage 20-30% of the
++   budget, start `step = 0.05*(ub-lb)` (not 0.1), and re-run the local stage a
++   second time after a restart rather than only at the very end.
++L3 **IPOP-style scheduled restarts**: restart unconditionally every fixed slice
++   of the budget with a population that GROWS (pop*2 on even restarts, capped by
++   remaining budget), keeping the global best. Different from R1's single
++   threshold trigger.
++L4 **Mixed mutation**: alternate DE/rand/1 (explore) and DE/current-to-best/1
++   (exploit) with a schedule in progress, instead of one fixed mutation.
++L5 **Quasi-Newton-ish rank-1 polish**: from gbest, estimate a diagonal scaling by
++   the accepted step lengths per direction and normalise the step componentwise.
++
++### Learning layer (meta_learning.py) - only if low-level has no idea left
++M1 **Continuous log-space reward shaping**: reward = log1p(max(0, init_f - f_new))
++   instead of 1/0 on global-best improvement. On multimodal problems the binary
++   reward is almost always 0.
++M2 **Per-sweep epsilon schedule**: `reset()` restarts epsilon at 1.0 and decays it
++   over the sweep (e.g. 1.0 -> 0.1 over ~30 generations). A global 0.999 decay
++   means later problems train fully greedy.
++M3 **Extend the action space** to also pick the mutation style or the population
++   shrink factor; this requires changing the caller in ec_algorithm.py too, and
++   `step` must still return a dict containing float `F` and `CR`.
++M4 **Observation**: add `dim/50`, `evals/max_evals`, and population diversity
++   (std of fitness or mean pairwise distance). Keep the tolerant loader.
++
++### Cross-cutting
++X1 Audit budget accounting: exactly one `evals` counter; increment on every
++   `evaluate_problem` call including initialisation, restarts and polish.
++
++## 5. Hard constraints (breaking these scores 0)
++- `DEOptimizer(dim, lower_bounds, upper_bounds, max_evals, params=..., controller=..., swarm_size=40)`
++  must stay constructible; `optimize(problem, train=..., seed=...)` returns
++  `(gbest, stats)` with the stats keys listed above.
++- `DiscreteDQNController(model_path=..., training=..., seed=...)`; methods
++  `reset`, `step`, `store_reward`, `get_total_loss`, `get_sweep_return`; attribute
++  `net`; `step` returns dict with float `F` and `CR`.
++- `evaluate_problem(problem, x)` must return a scalar float and handle both
++  MetaBox (`problem.func`, 2D input) and cocoex (`problem(x)`).
++- `dqn_model.pt` may not exist; never crash on a missing or mismatched checkpoint.
++- No prints/debug I/O left in metabbo/. No network access, no code execution.

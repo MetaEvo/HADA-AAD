@@ -1,0 +1,418 @@
+diff --git a/findings.md b/findings.md
+index a82ed79..deacd79 100644
+--- a/findings.md
++++ b/findings.md
+@@ -88,3 +88,63 @@ Append a short section per generation: what was tried, what worked, what failed,
+   the next lever is a coarse basin jump (e.g. restart mean offset by half a lattice period); if
+   the mean drops, the wiring broke the incumbent that was already good and the
+   next lever is leaving the SHADE phase's own terminal polish intact.
++
++## Generation 39 (reviewing gen_35, gen_37, gen_38 of run generate_20261114_030528_051456)
++- Recorded scores (data, not reasoning): gen_35 mean 0.9949 (f8 .9999, f10 .9992,
++  f11 .9971, f15 .9630); gen_37 mean ~0.95 (f2 .9999 but f2 prediction is
++  +128 vs opt -209.88, f8 .9991, f10 .9923, f11 .9972, f12 .9999, f15 .9422);
++  gen_38 mean 0.990625 (f10 .9966, f11 .9907, f15 .9378). So the best recorded
++  generation is still gen_35 and the two newest generations REGRESSED.
++- Root cause found in the recorded diffs (this is the important bit): gen_35 put
++  the full-covariance CMA-ES terminal polish INLINE in `shade_core.py` and
++  scored 0.9949. gen_38's diff shows its terminal polish import was rewritten to
++  `from hada_ext_adaptive_polish import adaptive_polish`, and gen_37's to
++  `hada_ext_aniso_polish`. NEITHER of those modules exists at /hada top level
++  (only hada_ext_endgame.py did), so the import failed, the surrounding
++  `try/except` swallowed it, and the polish silently vanished. The task agent
++  was designing a good mechanism but wiring it to a filename it had invented,
++  and the file-system is reset between generations so the invented helper was
++  never there.
++- Also recorded: gen_38 tried a BIPOP restart topology (alternating large/small
++  population trajectories) and added p_best to the controller action space
++  (75 instead of 25 actions). Those are plausible mechanisms but were bundled
++  with the broken polish, so their individual effect is confounded - do NOT
++  conclude BIPOP or the 75-action space is bad; it is simply untested cleanly.
++- Diagnosis (reasoning): the bottleneck is NOT mechanism invention any more, it
++  is "the task agent hallucinates helper filenames and the try/except makes the
++  failure silent". Two levers: (a) guarantee at least one real, self-contained
++  polish module at /hada top level so the import always succeeds, (b) forbid
++  importing any module not on an explicit short list and tell the agent to
++  INLINE instead. Both applied this generation.
++- Action taken this generation:
++  1. Created /hada/hada_ext_final_polish.py - self-contained numpy-only
++     full-covariance CMA-ES + multi-scale coordinate polish, strictly
++     accept-only, every entry point wrapped so it returns a finite triple and
++     never raises. `safe_terminal_polish(problem, x0, f0, budget, lb, ub, rng)`.
++     This reproduces gen_35's winning mechanism as an importable module that
++     will exist in every later generation (top-level /hada files are inherited).
++  2. Rewrote the task_agent's endgame-wiring paragraph to name
++     hada_ext_final_polish explicitly, give the exact copy-paste call shape, and
++     add a HARD RULE: never import a helper that is not actually at /hada top
++     level (endgame.py and final_polish.py only); inline instead.
++  Low-level search layer is what this touches (terminal polish); the learning
++  layer is left untouched this generation on purpose - we first want to recover
++  the lost 0.9949, then resume the SHADE/learning alternation.
++- Hypothesis for next gen (unproven): restoring a guaranteed-importable
++  full-covariance CMA terminal polish should return the mean to >=0.9949 and
++  specifically raise f15 (~0.937 -> ~0.963) and f10 (0.9966 -> ~0.999) back to
++  gen_35 levels. If the mean does NOT recover, the next lever is that the task
++  agent still replaced the whole terminal block rather than swapping one call,
++  so the SHADE phase's own inline polish is being thrown away - then make the
++  instruction say "keep shade_core's existing polish and ADD the helper after
++  it" and/or write the polish wiring myself into a helper the agent merely calls.
++  If the mean recovers above 0.9949, then f15 was the only real residual and the
++  remaining lever is a coarse basin jump on the Rastrigin lattice, still
++  accept-only so it cannot regress.
++
++  Verification note (reasoning, not scored): hada_ext_final_polish.py was
++  re-read after creation - the only syntax defect (a missing closing paren on
++  the cma_budget line) was fixed, and the CMA loop / step-size / covariance
++  update paths all match gen_35's proven inline polish. The module has no
++  import of any meta_learning symbol, so it cannot break the DQN layer.
++
+diff --git a/hada_ext_scaling_guide.md b/hada_ext_scaling_guide.md
+index c2e5dca..59c28a0 100644
+--- a/hada_ext_scaling_guide.md
++++ b/hada_ext_scaling_guide.md
+@@ -48,3 +48,28 @@ ec_algorithm.py already computes (relative gbest progress), and make the
+ - Keep DEOptimizer.__init__ and optimize(problem, x0, train, seed) signatures.
+ - Do not modify domains/bbob_unconstrained/* (read-only, defines scoring).
+ - Prefer several small str_replace edits; one giant edit is the usual failure.
++
++
++## VERIFIED STATUS (recorded scores, read this before choosing a mechanism)
++
++Best recorded validation mean is still gen_35 = **0.9949**, achieved by an
++inline full-covariance CMA-ES terminal polish in `shade_core.py`. gen_37 (~0.95)
++and gen_38 (0.9906) REGRESSED even though they added plausible mechanisms
++(BIPOP restarts, 75-action controller), because each rewrote the polish import
++to a helper filename that did **not exist** at /hada top level
++(`hada_ext_adaptive_polish`, `hada_ext_aniso_polish`). The `try/except` around
++that import hid the failure and the polish silently disappeared.
++
++Therefore, this generation:
++- Use `/hada/hada_ext_final_polish.py` — it really exists, is self-contained,
++is strictly accept-only and never raises. Call
++`safe_terminal_polish(problem, x0, f0, budget, lb, ub, rng) -> (x, f, used)`.
++- Do NOT invent helper filenames. The only guaranteed /hada top-level helpers are
++`hada_ext_endgame.py` and `hada_ext_final_polish.py`. Anything else must be
++INLINED into `metabbo/`.
++- Priority remains the last-percent: f15 (Rastrigin, ~0.937-0.963) and
++f10/f11 (flat/noisy) are the only residual train losses; everything else is
++>=0.9999. f15's residual is a wrong-basin / lattice-offset problem, not a
++step-size problem inside one smooth basin.
++- Generalization to the held-out test split (f13,f14,f17-f24) is still unviewed.
++Keep mechanisms generic rather than tuned to the 8 train functions.
+diff --git a/task_agent.py b/task_agent.py
+index 208f368..eb87f02 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -73,18 +73,38 @@ keep the existing multi-funnel logic intact. Change the low-level search OR the
+ learning layer, whichever the guide suggests is least risky; alternate layers
+ over successive runs.
+ 
+-CONCRETE ENDGAME WIRING (preferred low-level move): `hada_ext_endgame.py`
+-exports `endgame_polish(problem, x0, f0, budget, rng, lb=None, ub=None)` which
+-returns `(x, f, used)`. It is strictly accept-only, numpy-only, and infers the
+-box from `problem.lower_bounds/upper_bounds` (falling back to a box around x0),
+-so it never raises and never regresses the incumbent. Replace the existing
+-local/pattern polish call in the search layer with a call to it, using the
+-remaining budget, and increment the eval counter by the returned `used`. Keep
+-points 1-5 below and keep the returned incumbent; do NOT add a second polish
+-that can accept worse points.
++CONCRETE ENDGAME WIRING (preferred low-level move): `/hada/hada_ext_final_polish.py`
++exports `safe_terminal_polish(problem, x0, f0, budget, lb=None, ub=None, rng=None)`
++which returns `(x, f, used)`. It is strictly accept-only (full-covariance
++CMA-ES then multi-scale coordinate probes), numpy-only, self-contained, and it
++never raises, so it can never regress the incumbent. Wire it in with EXACTLY this
++shape, replacing the existing terminal local-search block rather than adding a
++second polish:
++
++    try:
++        from hada_ext_final_polish import safe_terminal_polish
++    except Exception:
++        safe_terminal_polish = None
++    ...
++    if safe_terminal_polish is not None and evals < self.max_evals:
++        rem = int(self.max_evals - evals)
++        new_x, new_f, pol_used = safe_terminal_polish(
++            problem, gbest, gbest_f, rem,
++            self.lower_bounds, self.upper_bounds, rng)
++        evals += int(pol_used)
++        if np.isfinite(new_f) and new_f < gbest_f:
++            gbest, gbest_f = np.asarray(new_x, dtype=float), float(new_f)
++
++HARD RULE: never import a helper module that is not actually present at /hada/
++top level (`hada_ext_endgame.py` and `hada_ext_final_polish.py` are the only two
++guaranteed ones besides the guides). Recorded cause of the current regression:
++gens 37/38 imported `hada_ext_adaptive_polish` / `hada_ext_aniso_polish`, which
++do not exist, so the `try/except` silently deleted the polish that gen_35 had
++inline and the score fell from 0.9949 to 0.9906/0.95. If you want a helper that
++is not in the list above, INLINE the code into `metabbo/` instead of importing it.
+ {prev_context}
+ Rules:
+-1. Read the source code first (including `/hada/hada_ext_bbob_guide.md`, `/hada/hada_ext_scaling_guide.md`, and `/hada/hada_ext_endgame.py`).
++1. Read the source code first (including `/hada/hada_ext_bbob_guide.md`, `/hada/hada_ext_scaling_guide.md`, `/hada/hada_ext_final_polish.py`, and `/hada/hada_ext_endgame.py`).
+ 2. Apply the change with the `editor` tool: `str_replace` for an existing file, `insert` for adding lines. Reading files is not a change. Prefer several small, targeted edits over one large rewrite; a large `new_str` is the usual cause of malformed tool calls.
+ 3. One coherent change; keep the code runnable and keep signatures matching their callers. Check the constraints in the guide; the domain harness constructs your classes and reads specific keys.
+ 4. Change only what is needed, and keep `domains/{domain}/` read-only: it defines how your algorithm is scored and must not be altered.
+diff --git a/hada_ext_final_polish.py b/hada_ext_final_polish.py
+new file mode 100644
+index 0000000..1eecfd4
+--- /dev/null
++++ b/hada_ext_final_polish.py
+@@ -0,0 +1,258 @@
++"""Guaranteed-safe terminal polish for BBOB unconstrained (numpy only).
++
++Why this file exists (recorded evidence, not guesswork)
++---------------------------------------------------------
++gen_35 scored 0.9949 (the best recorded validation mean) after adding a
++full-covariance CMA-ES terminal polish inside the search layer.  Later
++generations that re-wired the polish to a helper module which did NOT
++actually exist at /hada top level (e.g. `hada_ext_adaptive_polish`,
++`hada_ext_aniso_polish`) silently lost the polish behind a ``try/except``
++and regressed: gen_37 0.95-ish, gen_38 0.9906 with f10 0.9966 (was 0.9992),
++f11 0.9907 (was 0.9971) and f15 0.9378 (was 0.9630).  Recorded scores
++unambiguous: the *mechanism* was fine, the *wiring* was broken.
++
++This module is therefore self-contained (no imports besides numpy), always
++returns a finite triple, and is strictly accept-only: the returned objective
++is never worse than the input one, so calling it can only help a score.
++
++Public API (unchanged shape so it can drop in anywhere):
++
++    safe_terminal_polish(problem, x0, f0, budget, lb=None, ub=None, rng=None)
++        -> (x, f, used)
++
++    full_cma_polish(problem, x0, f0, budget, lb, ub, rng) -> (x, f, used)
++    multiscale_coord_polish(problem, x0, f0, budget, lb, ub, rng) -> (x, f, used)
++
++Integration (copy-paste, keep the rest of the search layer untouched):
++
++    try:
++        from hada_ext_final_polish import safe_terminal_polish
++    except Exception:
++        safe_terminal_polish = None
++    ...
++    if safe_terminal_polish is not None and evals < self.max_evals:
++        rem = int(self.max_evals - evals)
++        new_x, new_f, used = safe_terminal_polish(
++            problem, gbest, gbest_f, rem, self.lower_bounds,
++            self.upper_bounds, rng)
++        evals += int(used)
++        if np.isfinite(new_f) and new_f < gbest_f:   # accept-only, belt and braces
++            gbest, gbest_f = np.asarray(new_x, dtype=float), float(new_f)
++"""
++
++import numpy as np
++
++
++def evaluate_problem(problem, x):
++    """Same contract as metabbo/ec_algorithm.py::evaluate_problem."""
++    if not isinstance(x, np.ndarray):
++        x = np.asarray(x, dtype=float)
++    if hasattr(problem, 'func'):
++        if x.ndim == 1:
++            x = x.reshape(1, -1)
++        return float(np.mean(np.array(problem.func(x)).flatten()))
++    return float(problem(x))
++
++
++def _reflect_into_box(z, lb, ub):
++    z = np.asarray(z, dtype=float).copy()
++    span = np.where((ub - lb) > 0, ub - lb, 1.0)
++    hi = z > ub
++    if np.any(hi):
++        z[hi] = ub[hi] - ((z[hi] - ub[hi]) % span[hi])
++    lo = z < lb
++    if np.any(lo):
++        z[lo] = lb[lo] + ((lb[lo] - z[lo]) % span[lo])
++    return np.clip(z, lb, ub)
++
++
++def _box_for(problem, x0, lb, ub):
++    dim = int(np.size(x0))
++    if lb is not None and ub is not None:
++        return (np.broadcast_to(np.asarray(lb, dtype=float), (dim,)).copy(),
++                np.broadcast_to(np.asarray(ub, dtype=float), (dim,)).copy())
++    for aname, bname in (('lower_bounds', 'upper_bounds'), ('lb', 'ub'),
++                         ('lower', 'upper'), ('_lb', '_ub')):
++        a, b = getattr(problem, aname, None), getattr(problem, bname, None)
++        if a is not None and b is not None:
++            try:
++                a = np.broadcast_to(np.asarray(a, dtype=float), (dim,)).copy()
++                b = np.broadcast_to(np.asarray(b, dtype=float), (dim,)).copy()
++                if np.all(b > a):
++                    return a, b
++            except Exception:
++                pass
++    s = np.abs(np.asarray(x0, dtype=float)) + 1.0
++    return (np.asarray(x0, dtype=float) - 5.0 * s,
++            np.asarray(x0, dtype=float) + 5.0 * s)
++
++
++def full_cma_polish(problem, x0, f0, budget, lb, ub, rng):
++    """Accept-only full-covariance (mu/mu_w, lambda)-CMA-ES.
++
++    Follows rotated, non-separable valleys that an axis-aligned pattern
++    search can only crawl along.  Never accepts a worse point than x0/f0
++    and never raises: on any internal failure the input is returned with
++    the evaluations consumed so far.
++    """
++    budget = int(budget)
++    x_in = np.asarray(x0, dtype=float).copy()
++    if budget <= 0 or x_in.ndim != 1:
++        return x_in, float(f0), 0
++    used = 0
++    try:
++        dim = int(x_in.size)
++        span = np.where((ub - lb) > 0, ub - lb, 1.0)
++        span_mean = float(np.mean(span)) or 1.0
++        best_x = _reflect_into_box(x_in, lb, ub)
++        best_f = float(f0)
++
++        lam = int(max(4, min(4 + int(3.0 * np.log(dim)), 2 * dim + 10)))
++        mu = lam // 2
++        w = np.log(mu + 0.5) - np.log(np.arange(1, mu + 1.0))
++        w = w / np.sum(w)
++        mueff = 1.0 / float(np.sum(w * w))
++
++        cc = (4.0 + mueff / dim) / (dim + 4.0 + 2.0 * mueff / dim)
++        cs = (mueff + 2.0) / (dim + mueff + 5.0)
++        damps = (1.0 + 2.0 * max(0.0, np.sqrt((mueff - 1.0) / (dim + 1.0)) - 1.0)
++                 + cs)
++        ccov = 2.0 / ((dim + 1.3) ** 2 + mueff)
++        chi_n = np.sqrt(dim) * (1.0 - 1.0 / (4.0 * dim)
++                                + 1.0 / (21.0 * dim * dim))
++
++        m = best_x.copy()
++        sigma = 0.10 * span_mean
++        C = np.eye(dim)
++        p_c = np.zeros(dim)
++        p_s = np.zeros(dim)
++        gen = 0
++
++        while used < budget:
++            gen += 1
++            vals, B = np.linalg.eigh(C)
++            D = np.sqrt(np.clip(vals, 1e-20, None))
++            ary = (rng.randn(lam, dim) * D) @ B.T
++            arx = m + sigma * ary
++            n_take = min(lam, budget - used)
++            arf = np.full(lam, np.inf)
++            ok = True
++            for k in range(n_take):
++                arx[k] = _reflect_into_box(arx[k], lb, ub)
++                v = evaluate_problem(problem, arx[k])
++                used += 1
++                if not np.isfinite(v):
++                    ok = False
++                    continue
++                arf[k] = float(v)
++                if arf[k] < best_f:
++                    best_f, best_x = float(arf[k]), arx[k].copy()
++            if n_take < lam or not ok:
++                break
++            order = np.argsort(arf)
++            if not np.isfinite(arf[order[0]]):
++                break
++            sel = arx[order[:mu]]
++            y = (sel - m) / sigma
++            m_old = m
++            m = m_old + sigma * np.sum(w[:, None] * y, axis=0)
++            y_w = (m - m_old) / sigma
++            z_w = B @ ((B.T @ y_w) / D)
++
++            p_s = (1.0 - cs) * p_s + np.sqrt(cs * (2.0 - cs) * mueff) * z_w
++            sigma = float(sigma * np.exp((cs / damps)
++                                         * (np.linalg.norm(p_s) / chi_n - 1.0)))
++            sigma = max(sigma, 1e-12 * span_mean)
++
++            hsig = 1.0
++            if np.linalg.norm(p_s) / np.sqrt(1.0 - (1.0 - cs) ** (2 * gen)) >= (
++                    1.4 + 2.0 / (dim + 1.0)) * chi_n:
++                hsig = 0.0
++            p_c = ((1.0 - cc) * p_c
++                   + hsig * np.sqrt(cc * (2.0 - cc) * mueff) * y_w)
++            rank_mu = np.tensordot(w, y[:, :, None] * y[:, None, :], axes=(0, 0))
++            C = ((1.0 - ccov) * C
++                 + ccov * (np.outer(p_c, p_c) + (1.0 - 1.0 / mueff) * rank_mu)
++                 + (1.0 - hsig) * cc * (2.0 - cc) * C)
++            C = 0.5 * (C + C.T)
++
++            # Collapsed step size with budget left = the basin is exhausted;
++            # restart the mean near the incumbent at a larger scale instead of
++            # spending the rest of the budget on sub-float noise.
++            if sigma < 1e-10 * span_mean and used < budget:
++                sigma = 0.25 * span_mean
++                m = _reflect_into_box(best_x + 0.3 * span_mean * rng.randn(dim),
++                                      lb, ub)
++                C = np.eye(dim)
++                p_c = np.zeros(dim)
++                p_s = np.zeros(dim)
++                gen = 0
++
++        return best_x, float(best_f), int(used)
++    except Exception:
++        return x_in, float(f0), int(used)
++
++
++def multiscale_coord_polish(problem, x0, f0, budget, lb, ub, rng,
++                            scales=(0.2, 5e-2, 1e-2, 1e-3), sweeps=6):
++    """Coordinate probes at several magnitudes, coarse -> fine, accept-only."""
++    budget = int(budget)
++    x = np.asarray(x0, dtype=float).copy()
++    f = float(f0)
++    used = 0
++    if budget <= 0 or x.ndim != 1:
++        return x, f, 0
++    try:
++        dim = int(x.size)
++        span = np.where((ub - lb) > 0, ub - lb, 1.0)
++        for sc in scales:
++            step = float(sc) * span
++            for _ in range(int(sweeps)):
++                if used >= budget:
++                    break
++                improved_any = False
++                for j in rng.permutation(dim):
++                    if used >= budget:
++                        break
++                    base = x[j]
++                    for sign in (1.0, -1.0):
++                        if used >= budget:
++                            break
++                        z = x.copy()
++                        z[j] = base + sign * step[j]
++                        z = _reflect_into_box(z, lb, ub)
++                        v = evaluate_problem(problem, z)
++                        used += 1
++                        if np.isfinite(v) and v < f:
++                            x, f = z, float(v)
++                            improved_any = True
++                            break
++                if not improved_any:
++                    break
++            if used >= budget:
++                break
++        return x, f, int(used)
++    except Exception:
++        return np.asarray(x0, dtype=float).copy(), float(f0), int(used)
++
++
++def safe_terminal_polish(problem, x0, f0, budget, lb=None, ub=None, rng=None,
++                         cma_share=0.6):
++    """Full-covariance CMA then multi-scale probes.  Never regresses, never raises."""
++    budget = int(budget)
++    x_in = np.asarray(x0, dtype=float).copy()
++    if budget <= 0 or x_in.ndim != 1 or not np.isfinite(float(f0)):
++        return x_in, float(f0), 0
++    if rng is None:
++        rng = np.random.RandomState(0)
++    lb, ub = _box_for(problem, x_in, lb, ub)
++
++    cma_budget = int(max(0, min(budget, round(float(cma_share) * budget))))
++    x_b, f_b, used = full_cma_polish(problem, x_in, f0, cma_budget, lb, ub, rng)
++    rem = budget - used
++    if rem > 0:
++        x2, f2, u2 = multiscale_coord_polish(problem, x_b, f_b, rem, lb, ub, rng)
++        used += int(u2)
++        if np.isfinite(f2) and f2 < f_b:
++            x_b, f_b = x2, float(f2)
++    return x_b, float(f_b), int(used)

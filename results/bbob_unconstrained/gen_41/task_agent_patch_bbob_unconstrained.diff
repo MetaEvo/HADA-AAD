@@ -1,0 +1,375 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 999e53e..e348743 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -142,23 +142,33 @@ class DEOptimizer:
+             return np.clip(lb + np.clip(yv, 0.0, 1.0) * span_safe, lb, ub)
+ 
+         dirs = np.eye(n)
+-        step = 0.1
++        # --- N8: per-dimension step vector ----------------------------------
++        # A single scalar step cannot serve a rotated ill-conditioned
++        # quadratic (f3/f4) at once: the long axes need small steps while the
++        # short axes need large ones.  So every direction keeps its OWN step,
++        # all initialised to 0.1, and after a sweep that produced no NET gain
++        # only the directions whose two probes gave no gain are halved; the
++        # productive directions keep their (larger) step.
++        step = np.full(n, 0.1)
+         used = 0
+         min_step = 1e-8
+-        while used < budget and step > min_step:
++        while used < budget and float(np.max(step)) > min_step:
+             y_begin = y.copy()
+             f_begin = fy
+-            gains = []
++            gains = np.zeros(n)
++            probed = np.zeros(n, dtype=bool)
+             for k in range(n):
+                 if used >= budget:
+                     break
+                 u = dirs[k]
++                s_k = float(step[k])
+                 gain = 0.0
+-                y_p = np.clip(y + step * u, 0.0, 1.0)
++                probed[k] = True
++                y_p = np.clip(y + s_k * u, 0.0, 1.0)
+                 f_p = evaluate_problem(problem, to_x(y_p))
+                 used += 1
+                 if used < budget:
+-                    y_m = np.clip(y - step * u, 0.0, 1.0)
++                    y_m = np.clip(y - s_k * u, 0.0, 1.0)
+                     f_m = evaluate_problem(problem, to_x(y_m))
+                     used += 1
+                 else:
+@@ -168,7 +178,7 @@ class DEOptimizer:
+                 elif f_m < fy:
+                     sign, y_win, f_win = -1.0, y_m, f_m
+                 else:
+-                    gains.append(0.0)
++                    gains[k] = 0.0
+                     continue
+                 if f_win < fy:
+                     gain += fy - f_win
+@@ -176,7 +186,7 @@ class DEOptimizer:
+                     for _ in range(2):
+                         if used >= budget:
+                             break
+-                        y_next = np.clip(y + sign * step * u, 0.0, 1.0)
++                        y_next = np.clip(y + sign * s_k * u, 0.0, 1.0)
+                         f_next = evaluate_problem(problem, to_x(y_next))
+                         used += 1
+                         if f_next < fy:
+@@ -184,23 +194,30 @@ class DEOptimizer:
+                             y, fy = y_next, f_next
+                         else:
+                             break
+-                gains.append(gain)
++                gains[k] = gain
+ 
+             delta = y - y_begin
+             if fy < f_begin and used < budget:
+                 norm = float(np.linalg.norm(delta))
+                 if norm > 1e-10:
+                     new_dir = delta / norm
+-                    worst = int(np.argmin(gains)) if len(gains) == n else 0
++                    worst = int(np.argmin(gains))
+                     dirs[worst] = new_dir
++                    # A replaced direction inherits the mean step scale.
++                    step[worst] = max(min_step, float(np.mean(step)))
+                     if used < budget:
+-                        y_try = np.clip(y + step * new_dir, 0.0, 1.0)
++                        s_w = float(step[worst])
++                        y_try = np.clip(y + s_w * new_dir, 0.0, 1.0)
+                         f_try = evaluate_problem(problem, to_x(y_try))
+                         used += 1
+                         if f_try < fy:
+                             y, fy = y_try, f_try
+             if fy >= f_begin:
+-                step *= 0.5
++                # No net gain this sweep: halve ONLY the directions whose
++                # probes made no gain (others keep their step).
++                for k in range(n):
++                    if probed[k] and gains[k] <= 0.0:
++                        step[k] *= 0.5
+         return to_x(y), fy, used
+ 
+     def optimize(self, problem, x0=None, train=True, seed=None) -> Tuple[list, Dict[str, Any]]:
+@@ -227,39 +244,17 @@ class DEOptimizer:
+         # (Weierstrass, dim 20) is the only material validate loss, so the
+         # terminal local phase is given a much larger share than the thin 2-4%
+         # tail that was enough for the easy problems.
+-        # --- N7: descent-conditioned endgame -------------------------------------
+-        # A fixed terminal share is simultaneously too large for a smooth
+-        # quadratic basin that is still descending (f3/f4 each lost ~0.015 with
+-        # the fixed ~20% N1 tail) and too small for a rugged rotated Weierstrass
+-        # basin (f16 gained ~0.10 from the same tail).  So the DE is first run
+-        # to `soft_limit`, which reserves the LARGE tail.  If the DE is still
+-        # descending at that point it is resumed up to `hard_limit`, which
+-        # reserves only the SMALL tail, and the terminal polish receives just
+-        # that; if the DE has stalled the loop stops there and the polish
+-        # receives the full large tail.  The endgame size therefore follows
+-        # descent activity instead of being a constant.
+-        polish_lo_budget = int(min(max(2 * self.dim, 0.08 * self.max_evals),
+-                                   0.08 * self.max_evals))
+-        polish_hi_budget = int(min(max(2 * self.dim, 0.22 * self.max_evals),
+-                                   0.22 * self.max_evals))
+-        polish_lo_budget = max(1, min(polish_lo_budget, self.max_evals))
+-        polish_hi_budget = max(polish_lo_budget,
+-                               min(polish_hi_budget, self.max_evals))
+-        hard_limit = max(pop_size, self.max_evals - polish_lo_budget)
+-        soft_limit = max(hard_limit, self.max_evals - polish_hi_budget)
+-        # Hard budget cap: the DE share must never exceed max_evals, so the
+-        # single `evals` counter can never overshoot.
+-        hard_limit = int(min(hard_limit, self.max_evals))
+-        soft_limit = int(min(soft_limit, self.max_evals))
+-        # `stall <= descent_stall` at the soft limit means the incumbent moved
+-        # within the last few generations, i.e. the DE is still descending.
+-        descent_stall = 3
+-        # The local chunks are carved out of the DE share: the DE loop stops at
+-        # the *current* search limit, and each local phase is additionally
+-        # hard-capped by the evals remaining, so the total can never exceed
+-        # max_evals.
+-        search_limit = soft_limit
+-        polish_budget = polish_hi_budget
++        # FIXED endgame (N1): a constant 20-22% of the budget, floored at
++        # 2*dim so a tiny budget still gets a usable local phase.  The
++        # descent-conditioned variant (N7) measured f16 0.8374 vs 0.9417 for
++        # this fixed tail, so the endgame size is deliberately NOT conditioned
++        # on descent activity: the DE simply stops at `search_limit` and hands
++        # the rest to the terminal multi-start polish.
++        polish_budget = int(min(max(2 * self.dim, 0.20 * self.max_evals),
++                                0.22 * self.max_evals))
++        polish_budget = max(1, min(polish_budget, self.max_evals))
++        search_limit = max(1, int(min(self.max_evals - polish_budget,
++                                      self.max_evals)))
+         trigger_gap = max(1, search_limit // (n_local + 1))
+         triggers = [int(trigger_gap * (k + 1)) for k in range(n_local)]
+         next_trigger_idx = 0
+@@ -289,15 +284,11 @@ class DEOptimizer:
+         initial_population_positions = pop.copy()
+         initial_population_fitness = fitness.copy()
+ 
+-        # --- R5/R6/R7: SHADE success-history, archive, LPSR ------------------
++        # --- R7: LP population-size reference ---------------------------------
++        # `pop_init` is the initial population size.  It anchors the linear
++        # population-size reduction and the `pop_frac` observation; there is no
++        # SHADE success memory and no external archive in the plain core.
+         pop_init = int(pop_size)
+-        H = 8
+-        mem_F = np.full(H, 0.5)
+-        mem_CR = np.full(H, 0.5)
+-        mem_pos = 0
+-        archive = []
+-        archive_max = int(pop_init)
+-        p_best_frac = float(self.params.get('p_best', 0.1))
+ 
+         # Stagnation window (in generations without a gbest improvement).
+         stall = 0
+@@ -310,79 +301,48 @@ class DEOptimizer:
+         while not done and evals < search_limit:
+             iteration += 1
+ 
+-            # N7: if a memetic phase consumed the soft limit while the
+-            # incumbent was still descending, extend the DE into the small
+-            # tail instead of handing the whole large tail to the polish.
+-            if search_limit < hard_limit and stall <= descent_stall:
+-                search_limit = hard_limit
+-                polish_budget = polish_lo_budget
+-
+             params = dict(self.params)
+             pop_frac = float(pop_size) / max(1.0, float(pop_init))
+             if self.controller is not None:
+                 obs = {'iteration': iteration, 'evals': evals, 'gbest_f': gbest_f,
+                        'initial_gbest_f': initial_gbest_f, 'max_evals': self.max_evals,
+                        'stall': stall, 'stall_limit': stall_limit,
+-                       'pop_frac': pop_frac}
++                       'pop_frac': pop_frac,
++                       'budget_frac': float(evals) / max(1.0, float(self.max_evals)),
++                       'dim_frac': float(self.dim) / 50.0}
+                 step_params = self.controller.step(obs)
+                 if isinstance(step_params, dict):
+                     params.update(step_params)
+             
+-            # Controller sets the CENTRE (F_base/CR_base); the SHADE success
+-            # memory adapts each individual around it (R5).
+-            F_base = float(np.clip(params.get('F', self.F), 0.05, 1.2))
+-            CR_base = float(np.clip(params.get('CR', self.CR), 0.0, 1.0))
+-
+-            # current-to-pbest/1 ranking set (top p% of the population).
+-            p_n = max(2, int(np.ceil(p_best_frac * pop_size)))
+-            p_n = max(1, min(int(pop_size), p_n))
+-            p_idx = np.argsort(fitness)[:p_n]
+-
+-            S_F = []
+-            S_CR = []
+-            S_df = []
++            # Plain DE/current-to-best/1 core (R10): the controller's F/CR
++            # drive the mutation DIRECTLY, there is no SHADE success memory.
++            # The success-history variant measured 0.9687 (gen_7) vs 0.97945
++            # for this plain core, so it is deliberately reverted.
++            F_i = float(np.clip(params.get('F', self.F), 0.05, 1.2))
++            CR_i = float(np.clip(params.get('CR', self.CR), 0.0, 1.0))
+ 
+             prev_gbest_f = gbest_f
+             
+-            # Generate trial vectors with SHADE current-to-pbest/1 (R5/R6).
++            # Generate trial vectors with DE/current-to-best/1.
+             new_pop = np.copy(pop)
+-            trial_Fs = np.full(pop_size, F_base)
+-            trial_CRs = np.full(pop_size, CR_base)
+             for i in range(pop_size):
+-                F_mem = float(mem_F[mem_pos])
+-                CR_mem = float(mem_CR[mem_pos])
+-                cauchy = F_mem + 0.1 * np.tan(np.pi * (rng.rand() - 0.5))
+-                F_samp = float(np.clip(cauchy, 0.05, 1.2))
+-                if not np.isfinite(F_samp):
+-                    F_samp = F_mem
+-                F_i = float(np.clip(0.7 * F_samp + 0.3 * F_base, 0.05, 1.2))
+-                CR_i = float(np.clip(0.7 * (CR_mem + 0.1 * rng.randn())
+-                                     + 0.3 * CR_base, 0.0, 1.0))
+-                trial_Fs[i] = F_i
+-                trial_CRs[i] = CR_i
+-
+-                pb = int(p_idx[int(rng.randint(p_n))])
+-                if pop_size > 1:
++                # Two distinct donor indices, neither equal to the target.
++                if pop_size < 3:
++                    r1 = r2 = 0
++                else:
+                     r1 = int(rng.randint(pop_size))
+                     tries = 0
+-                    while (r1 == i or r1 == pb) and tries < 20:
++                    while (r1 == i) and tries < 20:
+                         r1 = int(rng.randint(pop_size))
+                         tries += 1
+-                else:
+-                    r1 = 0
+-                pool_n = pop_size + len(archive)
+-                if pool_n > 1:
+-                    r2 = int(rng.randint(pool_n))
++                    r2 = int(rng.randint(pop_size))
+                     tries = 0
+                     while (r2 == i or r2 == r1) and tries < 20:
+-                        r2 = int(rng.randint(pool_n))
++                        r2 = int(rng.randint(pop_size))
+                         tries += 1
+-                    x_r2 = pop[r2] if r2 < pop_size else archive[r2 - pop_size]
+-                else:
+-                    x_r2 = gbest
+ 
+-                mutant = (pop[i] + F_i * (pop[pb] - pop[i])
+-                          + F_i * (pop[r1] - x_r2))
++                mutant = (pop[i] + F_i * (gbest - pop[i])
++                          + F_i * (pop[r1] - pop[r2]))
+ 
+                 j_rand = rng.randint(0, self.dim)
+                 for j in range(self.dim):
+@@ -399,50 +359,20 @@ class DEOptimizer:
+             # Evaluate trial vectors
+             for i in range(pop_size):
+                 if evals >= search_limit:
+-                    # N7: at the soft limit, if the DE is still descending keep
+-                    # going into the small tail; otherwise stop for the big tail.
+-                    if search_limit < hard_limit and stall <= descent_stall:
+-                        search_limit = hard_limit
+-                        polish_budget = polish_lo_budget
+-                    if evals >= search_limit:
+-                        done = True
+-                        break
++                    done = True
++                    break
+                 trial_f = evaluate_problem(problem, new_pop[i])
+                 evals += 1
+                 
+-                # Greedy selection
++                # Greedy selection (plain core: no success memory, no archive).
+                 if trial_f < fitness[i]:
+-                    df = float(fitness[i] - trial_f)
+-                    S_F.append(float(trial_Fs[i]))
+-                    S_CR.append(float(trial_CRs[i]))
+-                    S_df.append(df)
+-                    self._archive_add(archive, pop[i], archive_max, rng)
+                     pop[i] = new_pop[i].copy()
+                     fitness[i] = trial_f
+                     if trial_f < gbest_f:
+                         gbest_f = trial_f
+                         gbest = new_pop[i].copy()
+ 
+-            # SHADE success-history update (R5): df-weighted Lehmer mean over
+-            # the successful trials, so F/CR learned this generation persist.
+-            if len(S_F) > 0:
+-                w = np.asarray(S_df, dtype=float)
+-                wsum = float(w.sum())
+-                if wsum > 0:
+-                    w = w / wsum
+-                else:
+-                    w = np.ones(len(w)) / float(len(w))
+-                sF = np.asarray(S_F, dtype=float)
+-                sCR = np.asarray(S_CR, dtype=float)
+-                den_F = float(np.sum(w * sF))
+-                den_CR = float(np.sum(w * sCR))
+-                mean_F = float(np.sum(w * sF * sF) / den_F) if den_F > 1e-12 else float(np.mean(sF))
+-                mean_CR = float(np.sum(w * sCR * sCR) / den_CR) if den_CR > 1e-12 else float(np.mean(sCR))
+-                mem_F[mem_pos] = float(np.clip(mean_F, 0.05, 1.2))
+-                mem_CR[mem_pos] = float(np.clip(mean_CR, 0.0, 1.0))
+-                mem_pos = (mem_pos + 1) % H
+-
+-            # L-SHADE linear population size reduction (R7): large early
++            # Linear population-size reduction (R7): large early
+             # diversity, small late population so the tail exploits.
+             pop_min = max(4, int(np.ceil(pop_init / 8.0)))
+             frac_done = float(evals) / max(1.0, float(search_limit))
+@@ -482,7 +412,9 @@ class DEOptimizer:
+                 next_obs = {'iteration': iteration, 'evals': evals, 'gbest_f': gbest_f, 
+                            'initial_gbest_f': initial_gbest_f, 'max_evals': self.max_evals,
+                            'stall': stall, 'stall_limit': stall_limit,
+-                           'pop_frac': float(pop_size) / max(1.0, float(pop_init))}
++                           'pop_frac': float(pop_size) / max(1.0, float(pop_init)),
++                           'budget_frac': float(evals) / max(1.0, float(self.max_evals)),
++                           'dim_frac': float(self.dim) / 50.0}
+                 is_done = (evals >= search_limit)
+                 if hasattr(self.controller, 'store_reward'):
+                     self.controller.store_reward(improved, next_obs, is_done)
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index 645c496..ad4636a 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -73,7 +73,7 @@ class DiscreteDQNController(ParamController):
+         F ∈ {0.1, 0.325, 0.55, 0.775, 1.0}
+         CR ∈ {0.0, 0.25, 0.5, 0.75, 1.0}
+     """
+-    def __init__(self, model_path: str = None, obs_dim: int = 6, bins: int = 5,
++    def __init__(self, model_path: str = None, obs_dim: int = 8, bins: int = 5,
+                 device: str = 'cpu', training: bool = False, update_freq: int = 10,
+                 buffer_capacity: int = 1000, batch_size: int = 64,
+                 lr: float = 1e-4, gamma: float = 0.99, target_update_freq: int = 50,
+@@ -187,7 +187,28 @@ class DiscreteDQNController(ParamController):
+             pop_frac = 1.0
+         pop_frac = float(min(1.0, max(0.0, pop_frac)))
+ 
+-        obs = [progress, rel_improve, gbest_f_norm, stall_frac, gap_norm, pop_frac]
++        # M4-lite: give the controller the one signal it lacked, how far into
++        # the evaluation budget it is, plus the problem dimension.  These are
++        # read from the observation dict when present and fall back to values
++        # derivable from `progress` so an older-shape dict never crashes.
++        budget_frac = float(observation.get('budget_frac', progress))
++        if not np.isfinite(budget_frac):
++            budget_frac = progress
++        budget_frac = float(min(1.0, max(0.0, budget_frac))
++                            )
++        dim_frac = float(observation.get('dim_frac', 0.0))
++        if not np.isfinite(dim_frac):
++            dim_frac = 0.0
++        dim_frac = float(min(1.0, max(0.0, dim_frac)))
++
++        obs = [progress, rel_improve, gbest_f_norm, stall_frac, gap_norm,
++               pop_frac, budget_frac, dim_frac]
++        # Defensive: the network width is authoritative.  Pad/truncate to
++        # obs_dim so a stale observation can never break the forward pass.
++        if len(obs) < self.obs_dim:
++            obs = obs + [0.0] * (self.obs_dim - len(obs))
++        elif len(obs) > self.obs_dim:
++            obs = obs[:self.obs_dim]
+         net_dtype = self.net.fc1.weight.dtype
+         return torch.tensor(obs, dtype=net_dtype, device=self.device)
+ 

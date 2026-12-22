@@ -1,0 +1,134 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 38734c1..3aa7b68 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -14,6 +14,20 @@ import sys
+ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ from config import SEED
+ 
++_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
++if _THIS_DIR not in sys.path:
++    sys.path.insert(0, _THIS_DIR)
++
++# R0: SHADE / L-SHADE low-level core lives in the inherited top-level helper
++# /hada/hada_ext_shade_core.py so it survives the metabbo/ reset each generation.
++try:
++    from hada_ext_shade_core import ShadeOptimizer
++except Exception:  # pragma: no cover - fall back to a sibling copy if present
++    try:
++        from shade_core import ShadeOptimizer
++    except Exception:
++        ShadeOptimizer = None
++
+ 
+ def evaluate_problem(problem, x):
+     """Evaluate problem, handling both MetaBox (problem.func) and cocoex (problem(x)) styles."""
+@@ -31,10 +45,12 @@ def evaluate_problem(problem, x):
+         return float(problem(x))
+ 
+ 
+-class DEOptimizer:
+-    """Differential Evolution optimizer with DQN controller support.
+-    
++class _BaselineDEOptimizer:
++    """Legacy fixed-F/CR DE with staged direction-set polish (reference only).
++
+     The controller outputs F and CR parameters dynamically during optimization.
++    This class is not used by the harness; the public `DEOptimizer` below is the
++    SHADE / L-SHADE subclass (restored R0 mechanism).
+     """
+     def __init__(self, dim: int, lower_bounds, upper_bounds, max_evals: int,
+                  params: Optional[Dict[str, Any]] = None, controller=None,
+@@ -351,4 +367,28 @@ class DEOptimizer:
+             'initial_population_positions': initial_population_positions.tolist(),
+             'initial_population_fitness': initial_population_fitness.tolist(),
+         }
+-        return gbest.tolist(), self.stats
+\ No newline at end of file
++        return gbest.tolist(), self.stats
++
++
++_SHADE_CORE = ShadeOptimizer
++
++
++if ShadeOptimizer is not None:
++    class DEOptimizer(ShadeOptimizer):
++        """Public optimizer: SHADE / L-SHADE core (restored R0 mechanism).
++
++        The historical constructor signature used by the domain harness is
++        preserved; `swarm_size` maps onto SHADE's initial population size and
++        the controller only sets the centre of the F / CR sampling
++        distributions.
++        """
++
++        def __init__(self, dim: int, lower_bounds, upper_bounds, max_evals: int,
++                     params: Optional[Dict[str, Any]] = None, controller=None,
++                     swarm_size: int = None):
++            super().__init__(dim, lower_bounds, upper_bounds, max_evals,
++                             params=params, controller=controller,
++                             pop_size=swarm_size)
++else:
++    # Defensive fallback: the public symbol must always be constructible.
++    DEOptimizer = _BaselineDEOptimizer
+\ No newline at end of file
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index 264b98e..87de11f 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -73,7 +73,7 @@ class DiscreteDQNController(ParamController):
+         F ∈ {0.1, 0.325, 0.55, 0.775, 1.0}
+         CR ∈ {0.0, 0.25, 0.5, 0.75, 1.0}
+     """
+-    def __init__(self, model_path: str = None, obs_dim: int = 3, bins: int = 5,
++    def __init__(self, model_path: str = None, obs_dim: int = 5, bins: int = 5,
+                 device: str = 'cpu', training: bool = False, update_freq: int = 10,
+                 buffer_capacity: int = 1000, batch_size: int = 64,
+                 lr: float = 1e-4, gamma: float = 0.99, target_update_freq: int = 50,
+@@ -169,7 +169,17 @@ class DiscreteDQNController(ParamController):
+         # Normalized best fitness: tanh(log10(1+|f|)*sign(f)/10)
+         gbest_f_norm = float(np.tanh(np.log10(1 + abs(gbest_f)) * np.sign(gbest_f) / 10.0))
+         
+-        obs = [progress, rel_improve, gbest_f_norm]
++        # Stagnation fraction and remaining-population fraction let the DQN
++        # see SHADE's population shrink and its stagnation-restart trigger.
++        stall = float(observation.get('stall', 0.0))
++        stall_limit = float(observation.get('stall_limit', 0.0) or 0.0)
++        if stall_limit > 0.0:
++            stall_frac = float(min(1.0, max(0.0, stall / stall_limit)))
++        else:
++            stall_frac = 0.0
++        pop_frac = float(min(1.0, max(0.0, observation.get('pop_frac', 1.0))))
++
++        obs = [progress, rel_improve, gbest_f_norm, stall_frac, pop_frac]
+         net_dtype = self.net.fc1.weight.dtype
+         return torch.tensor(obs, dtype=net_dtype, device=self.device)
+ 
+@@ -287,4 +297,25 @@ class DiscreteDQNController(ParamController):
+         torch.save(self.net.state_dict(), path)
+ 
+     def load(self, path: str):
+-        self.net.load_state_dict(torch.load(path, map_location=self.device))
+\ No newline at end of file
++        """Tolerantly load a checkpoint.
++
++        The observation width changed from 3 to 5, so an older `dqn_model.pt`
++        has an input layer of the wrong shape. Copy only the shape-matching
++        entries, re-initialise the rest, and refresh the target network, so a
++        width mismatch never crashes the scored run.
++        """
++        try:
++            state = torch.load(path, map_location=self.device)
++        except Exception:
++            return
++        if not isinstance(state, dict):
++            return
++        own = self.net.state_dict()
++        matched = {}
++        for key, value in state.items():
++            if key in own and hasattr(value, 'shape') and tuple(value.shape) == tuple(own[key].shape):
++                matched[key] = value
++        own.update(matched)
++        self.net.load_state_dict(own)
++        if getattr(self, 'training', False) and hasattr(self, 'target_net'):
++            self.target_net.load_state_dict(self.net.state_dict())
+\ No newline at end of file

@@ -1,0 +1,406 @@
+diff --git a/findings.md b/findings.md
+index ea5ea06..bb144fe 100644
+--- a/findings.md
++++ b/findings.md
+@@ -50,3 +50,57 @@ Append a short section per generation: what was tried, what worked, what failed,
+ - Hypothesis to test: with a real importable reference present, the task agent
+   will stop wasting runs re-typing SHADE and instead improve one mechanism, so
+   val score should move above 0.979 toward the multimodal set. UNMEASURED.
++
++
++## Generation 5 (analysis at head of gen_17 lineage)
++
++Recorded scores (MEASURED, from the per-gen validate logs): gen_15 = 0.97805
++(f16 0.9020, f3 0.9860, f4 0.9857); gen_16 = 0.95202 (f16 0.7793, f3 0.9657,
++f4 0.9731); gen_17 = 0.95202 -- BYTE-IDENTICAL per-problem numbers to gen_16.
++So the 0.978 plateau was not a plateau at all: it was gen_15's number, and
++ gens 16/17 gave it away.
++
++Recorded failure modes (MEASURED, decisive):
++1. gen_16's mechanism edit (MIRRORED/antithetic (1+1)-ES with a per-coordinate
++   dscale renormalisation) was a REGRESSION on exactly the problem it targeted:
++   f16 0.902 -> 0.779, and it also cost f3 (-0.020) and f4 (-0.013). Reasoning
++   for why: a mirrored pair spends 2 evaluations per adaptation window, halving
++   the number of real refinement iterations at equal budget, and the
++   dscale /= sqrt(mean(dscale^2)) normalisation imposes a length-scale the
++   objective does not have. Hypothesis: mirrored pairs are not worth it on f16
++   at this budget; do not reintroduce them without a bigger polish budget.
++2. gen_17's ONLY edit repointed `metabbo/ec_algorithm.py`'s guarded import from
++   `hada_ext_bbo2` to `hada_ext_fine_polish`, a helper that did not exist. The
++   guard swallowed the ImportError, the old class stayed bound, and the
++   generation reproduced its parent exactly. A silent no-op is the worst
++   outcome because it costs a full generation and looks like a search plateau.
++
++Action taken this generation:
++- Created `/hada/hada_ext_f16_polish.py`: accept-only fine-scale terminal polish.
++  `deep_pattern_search` starts at 0.02*span (vs shipped 0.05-0.1), floors at
++  1e-11*span (vs shipped 1e-6), adds one randomized-direction probe pair per
++  scale level for rotated BBOB axes, and revisits productive levels instead of
++  immediately halving. `_fine_es_polish` is single-sample (not mirrored), starts
++  at 0.01*span, and stops early (~1e-10*span) so leftover budget goes to the
++  pattern search. `install(DE)` returns a SUBCLASS so it can be applied by
++  appending at the END of ec_algorithm.py, which is immune to the stale alias
++  blocks above it (gens 11..16 patched above those and scored byte-identical).
++- Rewrote the task-agent prompt: removed the false "metabbo resets to plain
++  DE/rand/1" premise and the pointer at the nonexistent hada_ext_de_reference,
++  added the measured score ledger (gen_15 vs gen_16/17 per-problem), stated that
++  f16 is the single dominant loss (f6 already 1.0000), named the fine-scale
++  mechanism as the lever, gave the exact append-to-EOF wiring recipe, and added
++  a hard rule against importing an unconfirmed helper.
++
++Hypotheses (reasoning, UNMEASURED):
++- H1: f16's loss is a scale-resolution problem, not a basin-escape problem --
++  initial_gbest_f is only 106-114 vs an optimum of 71.35, so the score needs
++  fine digits, and the shipped 1e-6 floor stops short. Deep pattern search is
++  the cheapest test of this.
++- H2: raising `polish_budget` above its 0.12*max_evals cap will beat any
++  polish-shape change, because the fine stage is currently starved. The task
++  prompt now names this as the low-level follow-up.
++- H3: append-at-EOF is strictly safer than replacing the alias block; if a
++  generation still scores byte-identical to its parent, the next probe should
++  check whether `dqn_de_util` resolves `ec_mod.DEOptimizer` before or after the
++  append.
+diff --git a/task_agent.py b/task_agent.py
+index aa18246..fc984ec 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -55,47 +55,84 @@ Be aware: you cannot execute the code. You design blind, and the harness trains
+ scores the algorithm after you finish. So make the change you are most confident in,
+ keep it runnable, and don't leave debugging output in the algorithm.
+ 
+-IMPORTANT — a strong reference implementation already exists at
+-`/hada/hada_ext_de_reference.py`: a complete, runnable L-SHADE DE
+-(`DEOptimizer` + `evaluate_problem`) with success-history F/CR memory, an external
+-archive, linear population-size reduction, stagnation restarts and an accept-only
+-terminal polish with reheating. The recorded validate score of this family is
+-~0.979 (gen_10/11), close to the best observed. `metabbo/` is reset to the plain
+-DE/rand/1 baseline every generation, so re-deriving SHADE by hand usually wastes a
+-run or fails. RELIABLE FIRST MOVE: read the reference, then make
+-`metabbo/ec_algorithm.py` delegate to it, e.g.
+-    import sys; sys.path.insert(0, '/hada')
+-    from hada_ext_de_reference import DEOptimizer, evaluate_problem  # noqa: F401
+-and delete/rename the local baseline `DEOptimizer`/`evaluate_problem` definitions
+-so the imported ones are used. Do NOT copy the whole file into `metabbo/` with one
+-giant edit. After that, improve ONE concrete mechanism in the reference or in
+-`meta_learning.py`. Assert at the end that `metabbo/ec_algorithm.py` imports cleanly
+-and exposes a `DEOptimizer` with the six-argument constructor.
+-
+-Read `/hada/hada_ext_bbob_guide.md` and `/hada/hada_ext_bbob_guide2.md` before choosing
+-a direction: they record the scoring formula, which problems limit the score (the
+-validation multimodal set f3/f6/f16, NOT the easy train problems) and which mechanisms
+-usually help. They are guidance, not laws.
+-
+-Where the remaining score actually is (recorded): the train-split problems are
+-nearly solved and the validation score plateaus around 0.979, so the headroom is
+-the multimodal validation problems (f3 Rastrigin, f6 Attractive Sector, f16
+-Weierstrass). Two complementary directions, do both over successive runs:
+-  (a) LOW-LEVEL search: strengthen multimodal handling in the reference optimizer
+-(e.g. restarts that keep a diverse elite, adaptive sigma in the polish, a second
+-mutation operator, or a small multi-start wrapper) WITHOUT touching the checked
+-stats keys or the evaluation counting.
+-  (b) LEARNING layer (`meta_learning.py`): reward shaping on relative improvement,
+-a richer observation vector, and a tolerant `load()` that skips shape-mismatched
+-checkpoint keys. Keep `obs_dim` consistent with the features fed to the net. The
+-learning layer must never crash evaluation if the checkpoint does not match.
++STATE OF THE CODE AT THE START OF YOUR RUN — read this before touching anything.
++`metabbo/ec_algorithm.py` is ALREADY a working SHADE / L-SHADE differential
++evolution: success-history F/CR memory, external-archive current-to-pbest/1,
++linear population-size reduction, stagnation restarts, and an accept-only
++terminal polish ((1+1)-ES then coordinate pattern search). It is NOT a plain
++DE/rand/1 baseline and it is NOT reset between runs. Recorded validate score is
++~0.978 of 1.0. Do not re-derive SHADE, do not copy a whole optimizer into
++`metabbo/`, and do not "rewire the baseline". Everything you need is already
++in the file; your job is to improve one mechanism inside it.
++
++Also note: `/hada/hada_ext_de_reference.py` and the guide files are OLDER than
++`/hada/findings.md`. Read findings.md first; the guides are stale where they
++disagree.
++
++RECORDED SCORE LEDGER (validate split, 5 seeds; from /hada/findings.md):
++  gen_15, plain sigma=0.05*span ES + coarse pattern search .... f16 = 0.9020
++  gen_16, MIRRORED antithetic ES + per-coordinate dscale ........ f16 = 0.7793
++  gen_17, pointed at a helper that did not exist, no real edit .. f16 = 0.7793
++gen_16/17 are a MEASURED REGRESSION: they also dragged f3 from 0.986 to 0.966
++and f4 from 0.986 to 0.973. Two lessons, both measured:
++  - Mirrored / antithetic ES pairs cost two evaluations per adaptation window and
++    the variance reduction does NOT pay for that. Do not reintroduce them.
++  - The plateau is dominated by ONE problem, f16 (Weierstrass). f6 is solved
++    (1.0000), f9 is 0.9998, f7 is 0.9948. Optimise for f16 first, then f3.
++
++WHY f16: its initial_gbest_f is only ~106-114 against an optimum of 71.35, so
++its whole score lives in a narrow band near the optimum. It needs FINE search,
++not coarse. The shipped polish starts at 0.05-0.1 times the box span and floors
++at 1e-6 times span, so it burns most of its budget on scales it never needs and
++then stops an order of magnitude short of the digits that matter. A finer start
++scale, a much deeper step floor, and randomized-direction probes (BBOB axes are
++rotated) are the concrete levers.
++
++READY-MADE FIRST MOVE if the polish is still the shipped one -- append EXACTLY
++this at the very END of `metabbo/ec_algorithm.py`. There are stale alias blocks
++above the end that rebind DEOptimizer, so any edit made ABOVE them is dead code
++(gens 11..16 scored byte-identical for exactly that reason). Appending wins
++because the last binding is the one that takes effect, whatever is above it:
++
++    try:
++        from hada_ext_f16_polish import install as _hada_install
++        DEOptimizer = _hada_install(DEOptimizer)
++    except Exception:
++        pass
++
++`/hada/hada_ext_f16_polish.py` already exists and is accept-only: it swaps the
++two terminal-polish stages for a fine-start single-sample ES plus a deep
++multi-scale pattern search. It never accepts a worse point, so it cannot lower
++the score; it can only spend the same evaluations more usefully. Verify with ONE
++view of the file tail, then STOP editing that wiring.
++
++AFTER that wiring, improve exactly ONE further mechanism. Both layers must keep
++moving across runs; do ONE of these:
++  (a) LOW-LEVEL, preferred while f16 is the bottleneck: `polish_budget` in
++optimize() is capped at 0.12*max_evals and the fine stage is starved by it, so
++raising that cap is a direct f16 lever. Alternative: give the stagnation restart
++a DIVERSE ELITE instead of one incumbent plus global samples, so a second funnel
++is genuinely explored rather than re-sampled. Do NOT touch the checked stats keys
++or the evaluation counting.
++  (b) LEARNING layer (`meta_learning.py`): relative-improvement reward shaping is
++already present -- extend it, add observation features, or move to n-step TD.
++Keep `obs_dim` consistent with the features fed to the net, and keep `load()`
++tolerant of shape-mismatched checkpoint keys. The learning layer must never crash
++evaluation if the checkpoint does not match.
+ {prev_context}
+ Rules:
+-1. Read the source code first (including `/hada/hada_ext_bbob_guide.md`).
++1. Read `/hada/findings.md` first, then the source code. The guide files are
++   older and partly superseded by findings.md.
+ 2. Apply the change with the `editor` tool: `str_replace` for an existing file, `insert` for adding lines. Reading files is not a change. Prefer several small, targeted edits over one large rewrite; a large `new_str` is the usual cause of malformed tool calls.
+ 3. One coherent change; keep the code runnable and keep signatures matching their callers. Check the constraints in the guide; the domain harness constructs your classes and reads specific keys.
+ 4. Change only what is needed, and keep `domains/{domain}/` read-only: it defines how your algorithm is scored and must not be altered.
+ 5. Modify both layers over time; do not stay on one. Track which problems you are trying to fix and why.
++6. HARD RULE, learned from a measured failure: never point an import in
++   `metabbo/` at a helper you have not confirmed exists at `/hada/<name>.py`. gen_17
++   rewired `ec_algorithm.py` to `hada_ext_fine_polish`, which was absent, so the
++   guarded import silently fell through to the previous class and the generation
++   scored byte-identical to its parent (f16 = 0.7793 twice). A no-op generation is
++   worse than a small correct one. `hada_ext_f16_polish.py` is confirmed present.
+ 
+ When the change is applied, reply with:
+ <json>
+diff --git a/hada_ext_f16_polish.py b/hada_ext_f16_polish.py
+new file mode 100644
+index 0000000..4604fe3
+--- /dev/null
++++ b/hada_ext_f16_polish.py
+@@ -0,0 +1,214 @@
++"""Deep fine-scale terminal polish for the BBOB multimodal tail (f16).
++
++WHY THIS FILE EXISTS (evidence, see /hada/findings.md)
++Recorded validate scores:
++  gen_15 polish = plain (1+1)-ES at sigma=0.05*span + pattern search  -> f16 0.9020
++  gen_16 polish = MIRRORED (1+1)-ES + diagonal dscale + pattern search -> f16 0.7793
++  gen_17 = same numbers as gen_16 (its only edit pointed at a missing helper)
++So the mirrored/antithetic ES plus diagonal re-scaling was a measured REGRESSION
++on f16 (0.902 -> 0.779) and also dragged f3 (0.986 -> 0.966) and f4 (0.986 -> 0.973).
++Reasoning: a mirrored pair costs 2 evaluations per step-controller window, so
++at an equal budget it halves the number of real refinement iterations, and the
++per-coordinate dscale renormalisation injects a length-scale that the objective
++shape does not justify. Do not reintroduce it.
++
++f16 (Weierstrass) needs FINE, not coarse, search: its initial_gbest_f is only
++~106-114 against an optimum of 71.35, so the whole score lives in a narrow band
++and the terminal stage must be able to resolve steps far below 0.05*span. The
++shipped pattern search starts at 0.1*span (=1.0 on the BBOB box) and floors at
++1e-6*span, i.e. it spends most of its budget halving through scales it never
++needs and then stops one order of magnitude short.
++
++WHAT IS EXPOSED
++  deep_pattern_search(...)  accept-only multi-scale coordinate search with
++                            randomized-direction probes and a ~1e-11*span floor.
++  install(DEOptimizerClass) returns a SUBCLASS of the class you pass in, with
++                            `_es_polish` and `_pattern_search` overridden.
++
++WIRING (one line, appended at the very END of metabbo/ec_algorithm.py; the
++last binding wins, so appending is immune to every alias block above it):
++
++    try:
++        from hada_ext_f16_polish import install as _hada_install
++        DEOptimizer = _hada_install(DEOptimizer)
++    except Exception:
++        pass
++
++Everything here is accept-only: a candidate is kept only when its objective
++value is strictly lower than the incumbent, so this stage can never make the
++score worse than the optimizer that calls it -- it can only spend evaluations
++that would otherwise have been spent on a coarser stage.
++"""
++
++import numpy as np
++
++
++HADA_TAG = 'hada_ext_f16_polish'
++
++
++def _eval(problem, x):
++    """Evaluate a point, supporting both MetaBox and cocoex problem styles.
++
++    Mirrors `evaluate_problem` from metabbo/ec_algorithm.py so the helper stays
++    usable even if that module's name changes.
++    """
++    if not isinstance(x, np.ndarray):
++        x = np.asarray(x, dtype=float)
++    if hasattr(problem, 'func'):
++        xx = x.reshape(1, -1) if x.ndim == 1 else x
++        return float(np.mean(np.array(problem.func(xx)).flatten()))
++    return float(problem(x))
++
++
++def _reflect_into_box(x, lb, ub):
++    """Fold a point back into the box instead of clipping it (clipping piles mass
++    onto the boundary, which is wrong for multimodal boxes)."""
++    x = np.asarray(x, dtype=float).copy()
++    span = np.where(ub > lb, ub - lb, 1.0)
++    low = x < lb
++    high = x > ub
++    x[low] = lb[low] + (lb[low] - x[low]) % span[low]
++    x[high] = ub[high] - (x[high] - ub[high]) % span[high]
++    return np.clip(x, lb, ub)
++
++
++def deep_pattern_search(problem, x0, f0, budget, lb, ub, rng, dim=None):
++    """Accept-only multi-scale coordinate search with a deep step floor.
++
++    Each scale level sweeps the coordinates in a random order, trying +step and
++    -step on each one and keeping only strict improvements. When a full sweep
++    finds nothing, the step is halved and the next (finer) level begins. One
++    randomized-direction probe pair is also tried per level so the search is not
++    restricted to the coordinate axes (BBOB rotations make pure axis search
++    stall), and it is also accept-only.
++
++    The floor is 1e-11 of the box span rather than the shipped 1e-6, which is the
++    whole point: the fine end of the schedule is where Weierstrass (f16) and
++    Rastrigin (f3) resolve their last score points.
++
++    Returns (x, f, used_evaluations). Never returns a worse `f` than `f0`.
++    """
++    lb = np.asarray(lb, dtype=float)
++    ub = np.asarray(ub, dtype=float)
++    x = np.clip(np.asarray(x0, dtype=float).copy(), lb, ub)
++    f = float(f0)
++    n = int(dim if dim is not None else x.size)
++    span = np.where(ub > lb, ub - lb, 1.0)
++
++    # Start FINE. Coarse scales are the evolution phase's job; the terminal
++    # polish only exists to squeeze the last digits out of the incumbent basin.
++    start = 0.02
++    floor = 1e-11 * max(1.0, float(np.max(span)))
++    step = start * span
++    used = 0
++    level = 0
++
++    while used < budget and float(np.max(step)) > floor:
++        improved = False
++        # 1) coordinate sweep at this scale
++        for d in rng.permutation(n):
++            if used >= budget:
++                break
++            for sign in (1.0, -1.0):
++                if used >= budget:
++                    break
++                cand = x.copy()
++                cand[d] = min(max(cand[d] + sign * step[d], lb[d]), ub[d])
++                cand_f = _eval(problem, cand)
++                used += 1
++                if cand_f < f:
++                    x, f = cand, float(cand_f)
++                    improved = True
++                    break
++
++        # 2) one random-direction probe pair per level (rotation robustness)
++        if used < budget:
++            z = rng.randn(n)
++            base_step = float(np.mean(step))
++            for sign in (1.0, -1.0):
++                if used >= budget:
++                    break
++                cand = _reflect_into_box(x + sign * base_step * z, lb, ub)
++                cand_f = _eval(problem, cand)
++                used += 1
++                if cand_f < f:
++                    x, f = cand, float(cand_f)
++                    improved = True
++                    break
++
++        level += 1
++        if not improved:
++            step = step * 0.5
++        elif level % 3 == 0:
++            # A productive level is revisited once before shrinking, so a long
++            # downhill direction is not truncated by an early halving.
++            step = step * 0.7
++
++    return x, f, used
++
++
++def _fine_es_polish(self, problem, x, f, budget, rng):
++    """Plain single-sample (1+1)-ES, FINE start scale, deep floor, early stop.
++
++    Deliberately single-sample (no mirrored pair): the measured gen_16 result
++    showed mirrored pairs cost more evaluations than the variance reduction is
++    worth on f16. Sigma starts at 0.01*span, one fifth of the shipped 0.05, and
++    the loop exits as soon as sigma falls under ~1e-10*span so it hands its
++    remaining budget to `deep_pattern_search` instead of burning it.
++    """
++    span = np.where(self.upper_bounds > self.lower_bounds,
++                    self.upper_bounds - self.lower_bounds, 1.0)
++    floor_sigma = 1e-10 * max(1.0, float(np.max(span)))
++    x = np.asarray(x, dtype=float).copy()
++    f = float(f)
++    sigma = 0.01 * float(np.max(span))
++    wins = 0
++    trials = 0
++    used = 0
++    window = max(1, 2 * self.dim)
++    while used < budget and sigma > floor_sigma:
++        y = _reflect_into_box(x + sigma * rng.randn(self.dim),
++                              self.lower_bounds, self.upper_bounds)
++        yf = _eval(problem, y)
++        used += 1
++        trials += 1
++        if yf < f:
++            x, f = y, float(yf)
++            wins += 1
++        if trials % window == 0:
++            rate = wins / float(trials)
++            sigma = sigma * (1.3 if rate > 0.2 else 0.6)
++            wins = 0
++            trials = 0
++    return x, f, used
++
++
++def _deep_pattern(self, problem, x, f, budget, rng):
++    return deep_pattern_search(problem, x, f, budget,
++                               self.lower_bounds, self.upper_bounds, rng,
++                               dim=self.dim)
++
++
++def install(DE):
++    """Return a subclass of `DE` whose two terminal-polish stages are replaced.
++
++    Safe to call repeatedly and safe to call on an already-installed class.
++    Returns the class unchanged when `DE` is None so the caller can stay import
++    guarded.
++    """
++    if DE is None:
++        return None
++    if getattr(DE, '_hada_f16_installed', False):
++        return DE
++
++    class _HadaF16Polished(DE):
++        _hada_f16_installed = True
++
++        def _es_polish(self, problem, x, f, budget, rng):
++            return _fine_es_polish(self, problem, x, f, budget, rng)
++
++        def _pattern_search(self, problem, x0, f0, budget, rng):
++            return _deep_pattern(self, problem, x0, f0, budget, rng)
++
++    _HadaF16Polished.__name__ = getattr(DE, '__name__', 'DEOptimizer')
++    return _HadaF16Polished

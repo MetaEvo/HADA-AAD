@@ -1,0 +1,167 @@
+diff --git a/findings.md b/findings.md
+index 4e79516..4025b2d 100644
+--- a/findings.md
++++ b/findings.md
+@@ -25,3 +25,33 @@ Append a short section per generation: what was tried, what worked, what failed,
+   mechanisms should produce a targeted multimodal improvement and raise f6/f16
+   rather than over-engineer easy problems. A shaped continuous reward with a
+   richer observation should let the controller matter. Neither has been scored yet.
++
++## Generation 28 (reviewing gens 13-27 of run generate_20261114_030528_051456)
++- Recorded scores (from report.json/predictions.csv, this is data not reasoning):
++  validation mean climbed from the ~0.863 baseline to gen_23=0.9925 and
++  gen_27=0.9948. f6/f16 are no longer the loss drivers - the earlier "fix
++  multimodal" advice in hada_ext_bbob_guide.md is STALE and was actively
++  pointing task agents at already-solved ground. The dominant observed residual
++  losses are on flat/noisy train functions (gen_19 f10=0.9962, f11=0.9866,
++  f15=0.9379) and there is no validation view of the held-out test split.
++  Caveat: multi_seed_report shows std 0.0 and a single seed (42), so 0.9948 is
++  NOT statistically robust; treat per-gen noise as large and avoid reading
++  small deltas as real.
++- Diagnosis (reasoning): with validation already ~0.99, big rewrites are
++  overwhelmingly likely to regress and the real risk is overfitting the 8 train
++  functions (the score includes an unseen test split f13,f14,f17-f24). Prior
++  generation diffs (gen_27 = adaptive p_best schedule) are exactly the kind of
++  good, small low-level change that should keep being preferred over rewrites.
++- Action taken: rewrote the status section of hada_ext_bbob_guide.md to say
++  f6/f16 are solved and point at the last-percent + generalization as the
++  target; created hada_ext_scaling_guide.md with concrete low-risk endgame
++  mechanisms (SHADE success-history adaptation, weighted greedy local
++  refinement, endgame population decay, deterministic controller fallback tied
++  to Q-value margin); rewrote the task_agent instruction to forbid re-fixing
++  f6/f16 and to require ONE small low-risk change, alternating layers.
++- Hypothesis for next gen: an instruction that explicitly says "score is
++  already ~0.99, do not rewrite, pick one small endgame mechanism and
++  alternate layers" produces a non-regressing, possibly improving diff. If
++  scores stay ~0.99 or tick up, the stale-guide problem was the bottleneck; if
++  they regress, the next lever is making the guide even more prescriptive about
++  exactly which function each mechanism targets. Neither outcome is proven yet.
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+index 99c9bb2..41e4a7a 100644
+--- a/hada_ext_bbob_guide.md
++++ b/hada_ext_bbob_guide.md
+@@ -10,15 +10,33 @@ Reaching the initial best scores 0; reaching the optimum scores 1. The harness
+ reads gbest_f and initial_gbest_f from stats and tracks evals. evaluate_problem
+ must return a scalar float; increment evals every call.
+ 
+-## Problems that limit the score (initial-gen evidence, mean 0.863)
++## Current status (READ THIS, it supersedes the old 0.863 baseline)
++The recorded validation mean has climbed a LOT since the initial generation.
++Evidence from the generation logs:
++- initial generation: mean ~0.863 (f6=0.689, f16=0.672 were the big losses)
++- gen_23: validation mean 0.9925
++- gen_27: validation mean 0.9948 (std 0.0 with a single seed, so treat it as noisy)
++
++So multimodal f6/f16 ARE NOT unsolved anymore; earlier task agents already
++attacked them (adaptive p_best, stagnation restarts, mixed mutation, pattern
++search endgame). The remaining validate score is only ~0.5-1% off the ceiling.
++
++=> Do NOT spend a whole run re-fixing f6/f16. That ground is already good.
++=> The remaining value is in (a) the last-percent of refinement on the noisy/
++   flat problems and (b) GENERALIZATION to the held-out test functions
++   (f13,f14,f17-f24), which the validation split does not show you. The score
++   you are graded on includes the test split, so overfitting the 8 train
++   functions (f1,f2,f5,f8,f10,f11,f12,f15) is a real risk.
++
++See hada_ext_scaling_guide.md for concrete mechanisms for this endgame.
++
++## Historical difficulty note (kept for context, from the initial generation)
+ - f3 Rastrigin (separable multimodal): 0.887
+ - f4 Buche-Rastrigin: 0.970
+-- f6 Attractive Sector (multimodal): 0.689  <- biggest loss driver
++- f6 Attractive Sector (multimodal): 0.689
+ - f7 Step Ellipsoid: 0.977
+ - f9 Rosenbrock rotated: 0.983
+-- f16 Weierstrass (multimodal non-separable): 0.672  <- biggest loss driver
+-
+-Unimodal / quadratic-like problems are already near-solved. The value comes from
+-MULTIMODAL / MULTI-FUNNEL problems (f6, f16, f3). See part 2 in hada_ext_bbob_guide2.md
++- f16 Weierstrass (multimodal non-separable): 0.672
++These numbers describe where the algorithm STARTED, not where it is now.
+ 
+ 
+diff --git a/task_agent.py b/task_agent.py
+index 46910d7..0486d9e 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -55,18 +55,24 @@ Be aware: you cannot execute the code. You design blind, and the harness trains
+ scores the algorithm after you finish. So make the change you are most confident in,
+ keep it runnable, and don't leave debugging output in the algorithm.
+ 
+-Read `/hada/hada_ext_bbob_guide.md` before choosing a direction: it records the
+-scoring formula, which problems actually limit the score, and which mechanisms
+-usually help. It is a guide, not a law; you may test alternatives.
+-
+-A cheap high-value strategy when unsure: target the multimodal / multi-funnel
+-problems named in the guide at the low-level search layer (adaptive population,
+-restart on stagnation, mixed mutation, light local search), OR strengthen the
+-learning layer (reward shaping, richer observation, better action resolution).
+-Do both over successive runs.
++Read `/hada/hada_ext_bbob_guide.md` AND `/hada/hada_ext_scaling_guide.md`
++before choosing a direction. The first guide records the scoring formula and
++the CURRENT recorded status; the second lists concrete low-risk mechanisms.
++They are guides, not laws; you may test alternatives.
++
++IMPORTANT: the validation mean is already ~0.99, so most of the easy gains are
++banked. Multimodal f6/f16 were fixed generations ago - do NOT spend this run
++re-fixing them. The remaining headroom is the last-percent of refinement on
++noisy/flat problems and GENERALIZATION to the held-out test functions. A large
++rewrite is the most common way this score regresses; choose ONE small,
++low-risk change (SHADE success-history, weighted greedy local refinement,
++endgame population decay, or a safe deterministic controller fallback) and
++keep the existing multi-funnel logic intact. Change the low-level search OR the
++learning layer, whichever the guide suggests is least risky; alternate layers
++over successive runs.
+ {prev_context}
+ Rules:
+-1. Read the source code first (including `/hada/hada_ext_bbob_guide.md`).
++1. Read the source code first (including `/hada/hada_ext_bbob_guide.md` and `/hada/hada_ext_scaling_guide.md`).
+ 2. Apply the change with the `editor` tool: `str_replace` for an existing file, `insert` for adding lines. Reading files is not a change. Prefer several small, targeted edits over one large rewrite; a large `new_str` is the usual cause of malformed tool calls.
+ 3. One coherent change; keep the code runnable and keep signatures matching their callers. Check the constraints in the guide; the domain harness constructs your classes and reads specific keys.
+ 4. Change only what is needed, and keep `domains/{domain}/` read-only: it defines how your algorithm is scored and must not be altered.
+diff --git a/hada_ext_scaling_guide.md b/hada_ext_scaling_guide.md
+new file mode 100644
+index 0000000..d79e5a6
+--- /dev/null
++++ b/hada_ext_scaling_guide.md
+@@ -0,0 +1,40 @@
++# Scaling/Endgame Guide (read after hada_ext_bbob_guide.md)
++
++The validation mean is already ~0.99. A whole-run rewrite usually REGRESSES it.
++Small, surgical, low-risk changes win here. Choose ONE mechanism below.
++
++## Low-risk low-level search ideas (ec_algorithm.py)
++1. SHADE success-history adaptation. Maintain memories M_F, M_CR updated from
++   the fraction of successful trials each generation (Lehmer mean of successful
++   F, arithmetic mean of successful CR). Use those to centre the next generation's
++   dithering instead of a fixed F_base/CR_base. This adapts to flat vs rugged
++   problems automatically and rarely hurts.
++2. Weighted greedy local refinement. After the main DE loop, run a short affine
++   local search along the current best step directions (estimate a diagonal
++   scaling from recent successful trial deltas, then coordinate-sweep with those
++   step sizes). Keep only accepted improvements so the incumbent cannot regress.
++   This helps flat/tilted problems without touching the multi-funnel logic.
++3. Population-size decay by remaining budget. When the search is past ~60% of
++   evals and stagnating, shrink the population (already partially present in
++   _restart_population). A smaller pop in the endgame concentrates the diff
++   vectors on the incumbent and spends the last budget refining rather than
++   exploring. Make sure evals still count every evaluate_problem call.
++
++## Learning-layer ideas (meta_learning.py)
++The controller trains online during the TRAIN split and is then frozen for
++validation/test. If it learned little, it can ADD noise. Two safe directions:
++1. Guaranteed-safe fallback: when the controller's Q-values are close to equal
++   (max-min Q small) or it has barely trained, return the fixed baseline
++   {F:0.5, CR:0.5} instead of a random-ish greedy action. Determinism matters.
++2. Coarser, better-shaped reward: keep the shaped continuous reward
++ec_algorithm.py already computes (relative gbest progress), and make the
++   observation include eval-fraction and stall-fraction so the policy can tell
++   early exploration from late refinement. Avoid reintroducing a pure binary
++   reward.
++
++## Hard rules (violating these is what usually causes a 0 score)
++- Keep stats keys gbest_f and initial_gbest_f.
++- evaluate_problem must return a scalar float; increment evals on every call.
++- Keep DEOptimizer.__init__ and optimize(problem, x0, train, seed) signatures.
++- Do not modify domains/bbob_unconstrained/* (read-only, defines scoring).
++- Prefer several small str_replace edits; one giant edit is the usual failure.

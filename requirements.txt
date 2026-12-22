@@ -1,0 +1,17 @@
+# Runtime dependencies of the HADA framework.
+# For CPU-only PyTorch, follow the installation order in README.md.
+# The evaluation image additionally installs coco-experiment.
+GitPython>=3.1
+backoff>=2.2
+docker>=7.0
+litellm>=1.40
+matplotlib>=3.8
+networkx>=3.2
+numpy>=1.26
+openai>=1.30
+pandas>=2.0
+pymoo>=0.6
+pygraphviz>=1.11
+python-dotenv>=0.21
+requests>=2.28
+torch

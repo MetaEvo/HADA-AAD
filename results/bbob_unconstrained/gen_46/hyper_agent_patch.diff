@@ -1,0 +1,494 @@
+diff --git a/findings.md b/findings.md
+index 23b4b15..47fa9a0 100644
+--- a/findings.md
++++ b/findings.md
+@@ -96,3 +96,61 @@ diagonal-scaled quasi-Newton (SR1/BFGS) final stage instead of pattern search.
+ Risk: the wiring edit is the only edit that must land correctly; verify it with a
+ single `view` of the tail and stop. Another empty patch would be a prompting bug,
+ not a search bug.
++
++## Generation 4 (analysis of the gen_13..gen_42 record; head at gen_42)
++
++MEASURED (recorded scores, not reasoning):
++- gen_42 TRAIN report = 0.990575 (total 8). Its predictions.csv shows the train
++  residual: f10 0.9811, f11 0.9839, f15 0.9597, f8 0.9999; f1/f2/f5/f12 = 1.0.
++- gen_42 VALIDATE (5 seeds) = overall_mean 0.9652, std 0.0098, per-seed 0.9551 ..
++  0.9772. Per-problem (single-seed file): f16 0.8939, f4 0.9546, f3 0.9651,
++  f7 0.9790, f9 0.9986, f6 0.9999.
++- So the earlier finding "f16 = 0.759, f6 solved, restore sr1_polish" is STALE at
++  this HEAD. The lineage has moved on: f16 is now ~0.894 and f4 (~0.955) is the
++  second loss. The old `hada_ext_f16_guide.md` recipe targets a call
++  (`self._es_polish(...)`) that NO LONGER EXISTS in `metabbo/ec_algorithm.py`; the
++  file now has `_axis_polish` + `_cma_polish` + two-stage terminal polish. A task
++  agent following that stale guide would do a no-op `str_replace` (old_str not
++  found) and ship an empty patch -- this is likely why several recent generations
++  plateaued instead of improving.
++
++MEASURED (gen_42 chat history + diff): the task agent did make a real edit -- it
++added `_cma_polish` and rewired the terminal polish to CMA-ES (65% of polish
++budget) then coordinate search. That is the correct direction and it is already
++banked in the baseline. The validate score 0.9652 vs the older recorded 0.979
++on a *different* lineage view is not directly comparable; within this lineage the
++validate split is what selects the parent.
++
++Action taken this generation:
++- Created `/hada/hada_ext_polish3.py`: numpy-only, import-safe, STRICTLY
++  accept-only `multistart_polish(eval_fn, x0, f0, budget, rng, lb, ub)`. Three
++  full-covariance CMA-ES rounds restarted at sigma = 0.10/0.03/0.01 of the box
++  span (the shipped polish runs ONE round at one coarse sigma), then a
++  multi-scale coordinate sweep. It cannot return f worse than the input, so
++  wiring it can only improve or tie.
++- Created `/hada/hada_ext_endgame_guide.md`: corrected measured per-problem
++  numbers and the exact current `str_replace` (swap the `self._axis_polish(...)`
++  try/except block for the guarded `multistart_polish` call using a
++  `lambda _c: evaluate_problem(problem, _c)` evaluator). Explicitly tells the
++  agent NOT to follow the stale f16/wiring guides.
++- Rewrote `task_agent.py` instruction: points at the endgame guide only, states
++  the baseline already contains the L-SHADE + CMA polish core, gives the corrected
++  validate table (f16 0.894 / f4 0.955 / f3 0.965), mandates ONE polish
++  `str_replace` then one `view`, and keeps a single crash-proof learning-layer
++  edit (richer observation or tolerant `load()`). Added an explicit 5-step
++  budget sequence, since empty patches (not weak search) were the repeated
++  failure.
++
++Hypotheses (UNMEASURED, reasoning):
++1. Multi-restart CMA at shrinking sigma should lift f16 and f4 (both narrow/
++   saw-tooth basins where a single coarse-sigma round stalls at the basin rim).
++   If it does not, the next probe should raise the fine-sigma rounds' share
++   (cma_share>0.7) or add a saw-tooth-aware (Bueche-Rastrigin) 1-D period scan.
++2. The biggest repeated failure mode across generations is a STALE GUIDE:
++   each generation the task agent is told a call/API exists that a later task
++   agent already rewrote. Rule for future hyper-agents: re-`view`
++   `metabbo/ec_algorithm.py` yourself and quote the EXACT current snippet in the
++   guide (or give the agent a search-then-replace recipe) rather than reusing a
++   prior guide's literal old_str. This is a strong hypothesis from the gen_42
++   chat history, which did view the live file and succeed, vs older gens that
++   followed a stale literal.
+diff --git a/task_agent.py b/task_agent.py
+index 3173ced..9b3ab04 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -55,65 +55,67 @@ Be aware: you cannot execute the code. You design blind, and the harness trains
+ scores the algorithm after you finish. So make the change you are most confident in,
+ keep it runnable, and don't leave debugging output in the algorithm.
+ 
+-IMPORTANT — read `/hada/hada_ext_f16_guide.md` BEFORE ANY EDIT. It contains the
+-exact, one-edit polish-swap recipe and the current measured numbers.
+-
+-THE BASELINE THAT SHIPS IN `metabbo/ec_algorithm.py` IS ALREADY A WORKING SHADE
+-VARIANT (archive, Lehmer F/CR memory, L-SHADE reduction, stagnation restarts,
+-ES+pattern polish). It scores ~0.955 on the VALIDATE split, essentially all of
+-the residual being f16 (~0.759). So the value this generation is ONE mechanism on
+-top of the inherited optimizer, not a rewrite of its core: replace its weak
+-terminal polish with `/hada/hada_ext_polish.sr1_polish`. Do not re-derive SHADE,
+-do not wire `hada_ext_bbo2`, do not hand-copy an optimizer.
+-
+-FIRST EDIT (mandatory, before anything else): read `/hada/hada_ext_f16_guide.md`,
+-`view` the terminal-polish section of `metabbo/ec_algorithm.py` (the
+-`self._es_polish(...)` call inside `optimize`), and perform the ONE `str_replace`
+-it specifies -- swap that call for the guarded `hada_ext_polish.sr1_polish(...)`
+-block, keeping the 16-space indent. That is the whole edit. The baseline already
+-contains the working SHADE/L-SHADE core; you are NOT wiring anything new and you
+-must NOT re-derive or hand-copy an optimizer into `metabbo/` (that giant-edit
+-path is what burned a whole generation and produced an empty patch). NEVER insert
+-text inside a method body. After the edit, `view` the region once to confirm the
+-`try:` starts at column 0 relative to its block and the indentation is consistent.
++IMPORTANT — read `/hada/hada_ext_endgame_guide.md` BEFORE ANY EDIT. It holds the
++CURRENT measured per-problem validate numbers and an exact, one-edit polish-swap
++recipe against the file that actually ships today. The older guides
++(`hada_ext_f16_guide.md`, `hada_ext_wiring.md`, `hada_ext_bbob_guide*.md`) name a
++baseline that no longer exists at this HEAD; treat them as background only.
++
++THE BASELINE THAT SHIPS IN `metabbo/ec_algorithm.py` IS ALREADY A WORKING
++L-SHADE VARIANT (archive, Lehmer F/CR memory, L-SHADE reduction, stagnation
++restarts, a CMA-ES terminal polish followed by a coordinate pattern search).
++Measured validate = ~0.965 (5 seeds, std ~0.0098), with f16 0.894, f4 0.955,
++f3 0.965 as the residual and f6/f9 solved. The value this generation is ONE
++mechanism on top of the inherited optimizer, not a rewrite of its core: the
++terminal polish runs a SINGLE CMA-ES round at one coarse sigma and then a single
++coordinate sweep. Replace it with the multi-restart version in
++`/hada/hada_ext_polish3.py`. Do not re-derive SHADE, do not hand-copy an
++optimizer into `metabbo/`.
++
++FIRST EDIT (mandatory, before anything else): read
++`/hada/hada_ext_endgame_guide.md`, `view` the terminal-polish section of
++`metabbo/ec_algorithm.py` (the `self._axis_polish(...)` call inside `optimize`),
++and perform the ONE `str_replace` it specifies, matching the indentation you
++actually see. That is the whole low-level edit. NEVER insert text inside a
++method body, never past a giant copy. After the edit, `view` the region once to
++confirm the indentation is consistent.
+ 
+ Scoring: RI = (initial_gbest_f - gbest_f) / (initial_gbest_f - opt_val), clipped
+-to [0,1], averaged over the problems in the split. Read `/hada/hada_ext_f16_guide.md`
+-FIRST -- it has the current, measured numbers and the exact next edit. The two
+-older guides (`/hada/hada_ext_bbob_guide.md`, `/hada/hada_ext_bbob_guide2.md`) are
+-background only; their per-problem tables are stale.
+-
+-IMPORTANT: the `report.json` with `total: 8` (score ~0.9948) is the TRAIN split
+-and does NOT include f16. It is not the score that matters. The HELD-OUT
+-VALIDATE split (5 seeds) is ~0.9551 and breaks down as (MEASURED, see
+-`/hada/hada_ext_f16_guide.md`):
+-  f16 Weierstrass     = 0.7591 +/- 0.0385  <- ~all of the headroom. Fix THIS.
+-  f4  Bueche-Rastrigin= 0.9879
+-  f3  Rastrigin        = 0.9895
+-  f7  Step Ellipsoid   = 0.9944
+-  f9  Rosenbrock rot.  = 0.9998
+-  f6  Attractive Sector= 1.0000  (solved; do NOT spend effort here)
+-So: ONE target, f16, a narrow-basin highly multimodal Weierstrass function whose
+-score swings 0.708-0.806 across seeds. The global L-SHADE search already gets the
+-basin right; what is weak is the FINAL polish (a single scalar sigma shared by
+-20 axes). `/hada/hada_ext_polish.py` (already written, import-safe) has the fix:
+-an independent-1/5-rule per-axis mirrored ES followed by a coordinate secant /
+-diagonal quasi-Newton line search. `/hada/hada_ext_f16_guide.md` gives the exact
+-one-`str_replace` swap-in inside `optimize`, wrapped in try/except so the patch
+-can never score worse than the baseline. Do that.
+-
+-LEARNING layer (`meta_learning.py`): if you still have budget after the polish
+-edit is in and verified, make ONE small, crash-proof improvement -- e.g. expose a
+-richer observation (fraction of evals elapsed / stagnation fraction / diversity
+-proxy already partly present) to the controller, or keep a tolerant `load()` that
+-skips shape-mismatched checkpoint keys. The controller must never crash the run
+-when the checkpoint does not match. Do not rewrite the DQN.
+-
+-Tool budget discipline: you have a limited number of tool calls. Spending them
+-all on re-deriving SHADE leaves the scored patch empty, which happened last
+-generation. Sequence: (1) wiring insert, (2) verify with one `view`, (3) ONE
+-mechanism edit. Stop and answer when the edit is in; a small verified change
+-scores, an ambitious unfinished one scores nothing.
++to [0,1], averaged over the problems in the split.
++
++The `report.json` with `total: 8` (score ~0.99) is the TRAIN split and does NOT
++include f16; it is not the score that selects the next parent. The held-out
++VALIDATE split is what matters and is currently:
++  f16 Weierstrass      = 0.894   <- biggest residual
++  f4  Bueche-Rastrigin = 0.955   <- saw-tooth basins, second residual
++  f3  Rastrigin         = 0.965
++  f7  Step Ellipsoid    = 0.979
++  f9  Rosenbrock rot.   = 0.999
++  f6  Attractive Sector = 1.000   (solved; spend nothing here)
++All three of the weak functions are multimodal with many narrow basins, and all
++three are non-separable/rotated. The inherited polish handles the easy shapes
++and the global phase already lands in the right basin; the residual is the last
++bit of local refinement. `/hada/hada_ext_polish3.py` (import-safe, numpy-only,
++strictly accept-only) restarts full-covariance CMA-ES at three shrinking sigmas
++plus a multi-scale coordinate sweep -- that is the mechanism to wire. Any
++substitute you test must also be strictly accept-only, so it cannot regress.
++
++LEARNING layer (`meta_learning.py`): the harness trains the controller and then
++scores the optimizer, so the learning layer must never be able to crash or
++degrade a good run. After the low-level edit is in and verified, make ONE small
++crash-proof improvement among: a richer observation dict for the controller
++(add keys such as `eval_frac` = evals / max_evals and `stall_frac` = stall /
++stall_limit -- the loop already computes both), or a tolerant `load()` that skips
++shape-mismatched checkpoint keys and falls back to the randomly-initialised
++network. Guard the new observation so a shape mismatch cannot throw. Do not
++rewrite the DQN and do not require new checkpoint shapes.
++
++Tool budget discipline: you have a limited number of tool calls (40). Spending
++them all on re-deriving SHADE or re-reading every guide leaves the scored patch
++EMPTY, which has happened before. Sequence: (1) the ONE polish `str_replace`,
++(2) one `view` to verify indentation, (3) optionally the ONE learning-layer edit,
++(4) verify it, (5) answer. Nothing else. A small verified change scores; an
++ambitious unfinished one scores nothing.
+ {prev_context}
+ Rules:
+ 1. Read the source code first (including `/hada/hada_ext_bbob_guide.md`).
+diff --git a/hada_ext_endgame_guide.md b/hada_ext_endgame_guide.md
+new file mode 100644
+index 0000000..115354e
+--- /dev/null
++++ b/hada_ext_endgame_guide.md
+@@ -0,0 +1,80 @@
++# Terminal-polish swap (read this FIRST, then do exactly one edit)
++
++## Measured truth (from the recorded validate split, not a guess)
++
++Validate score of the current lineage is ~0.965 (`multi_seed_report.json`, 5 seeds,
++std 0.0098, per-seed 0.955 .. 0.977). Per-problem (measured, one seed run):
++
++    f16 Weierstrass   = 0.8939   <- biggest single loss
++    f4  Bueche-Rastr  = 0.9546   <- second loss (multimodal, narrow basins)
++    f3  Rastrigin     = 0.9651
++    f7  Step Ellipsoid= 0.9790
++    f9  Rosenbrock    = 0.9986
++    f6  Attractive Sec= 0.9999   (solved -- do NOT touch)
++
++The train split (`report.json` with `total: 8`, score ~0.99) does NOT contain f16
++or f4. It is not the number that selects the next parent.
++
++So the loss is f16 + f4 + f3: all three are multimodal with MANY narrow basins
++(f4 is Bueche-Rastrigin, a *saw-tooth* basin landscape). The global L-SHADE
++phase already finds the right region; what is weak is the terminal polish.
++
++## The single edit
++
++`/hada/hada_ext_polish3.py` (already written, numpy-only, import-safe) exports
++
++    multistart_polish(eval_fn, x0, f0, budget, rng, lb, ub) -> (x, f, used)
++
++It is strictly accept-only (never returns an f worse than f0) and does:
++  1. THREE full-covariance CMA-ES rounds restarted from the same incumbent at
++     sigma = 0.10 / 0.03 / 0.01 of the box span. The baseline polish runs ONE
++     CMA-ES round at a coarse sigma; a single round cannot resolve a saw-tooth /
++     lattice basin, and it never refines after the covariance has adapted.
++  2. a multi-scale coordinate sweep (pattern search with automatic step halving)
++     to clean up the plateau / step structure (f7) that CMA smooths over.
++
++In `/hada/metabbo/ec_algorithm.py` the terminal polish currently calls
++`self._axis_polish` inside a try/except. `view` the file, find EXACTLY this
++block (16-space `try`, 20-space body) and `str_replace` it:
++
++        try:
++            new_gbest, new_gbest_f, used = self._axis_polish(
++                problem, gbest, gbest_f, es_budget, rng)
++            evals += used
++            if np.isfinite(new_gbest_f) and new_gbest_f < gbest_f:
++                gbest_f = float(new_gbest_f)
++                gbest = np.asarray(new_gbest, dtype=float)
++        except Exception:
++            pass
++
++When you `view` the file you will see the `try` sitting at some indentation inside
++`optimize` (16 spaces at the time of writing), with the body one level deeper
++(20 spaces). Copy the block EXACTLY as it appears -- same leading whitespace, no
++re-indenting -- and use that as your `old_str`. Replace it with:
++
++        try:
++            from hada_ext_polish3 import multistart_polish
++            new_gbest, new_gbest_f, used = multistart_polish(
++                lambda _c: evaluate_problem(problem, _c),
++                gbest, gbest_f, es_budget, rng,
++                self.lower_bounds, self.upper_bounds)
++            evals += used
++            if np.isfinite(new_gbest_f) and new_gbest_f < gbest_f:
++                gbest_f = float(new_gbest_f)
++                gbest = np.asarray(new_gbest, dtype=float)
++        except Exception:
++            pass
++
++`evaluate_problem` is already imported/defined at module scope in that file, and
++`self.lower_bounds` / `self.upper_bounds` exist. `/hada` is on `sys.path` (the file's
++top does `sys.path.insert(0, dirname(dirname(abspath(__file__))))`), so the import
++resolves; the enclosing try/except keeps the run safe if it ever does not.
++
++Do NOT hand-copy the helper body into `metabbo/` and do NOT re-derive SHADE. The
++baseline already contains the L-SHADE archive/memory/restart core.
++
++## Then STOP
++
++One verified `str_replace` + one `view` to confirm indentation, then answer. A
++small verified polish swap scores; an ambitious unfinished rewrite scores nothing
++(this happened before: an empty patch after 40 tool calls).
+diff --git a/hada_ext_polish3.py b/hada_ext_polish3.py
+new file mode 100644
+index 0000000..f6a1187
+--- /dev/null
++++ b/hada_ext_polish3.py
+@@ -0,0 +1,207 @@
++'''Accept-only terminal polish helper (numpy only, import-safe).
++
++Two complementary stages, both strictly accept-only, so the objective returned
++is never worse than the input incumbent:
++
++  1. multi-restart full-covariance CMA-ES at shrinking sigma
++     (0.10 / 0.03 / 0.01 of the mean box span). The shipped DEOptimizer
++     already has a single CMA-ES polish; restarting it at finer sigma is what
++     was missing -- one round at a coarse sigma cannot resolve the narrow
++     lattice-like basins of f16 (Weierstrass) / f3 (Rastrigin) / f4.
++
++  2. multi-scale axis sweep (coordinate pattern search with automatic
++     step halving) for the residual plateau / step-ellipsoid structure (f7),
++     which a covariance model smooths over.
++
++Public entry point: multistart_polish(eval_fn, x0, f0, budget, rng, lb, ub)
++  -> (x_best, f_best, evals_used)
++`eval_fn` must map a 1-D numpy array to a float (or raise); exceptions and
++non-finite values are treated as +inf and the candidate is rejected.
++'''
++
++import numpy as np
++
++
++def _reflect(cand, lb, ub):
++    '''Reflect a point back into the box (avoid boundary mass).'''
++    span = np.where(ub > lb, ub - lb, 1.0)
++    c = np.asarray(cand, dtype=float).copy()
++    low = c < lb
++    high = c > ub
++    c[low] = lb[low] + (lb[low] - c[low]) % span[low]
++    c[high] = ub[high] - (c[high] - ub[high]) % span[high]
++    return np.clip(c, lb, ub)
++
++
++def _safe_eval(eval_fn, cand):
++    try:
++        v = float(eval_fn(cand))
++    except Exception:
++        return np.inf
++    return v
++
++
++def _cma_round(eval_fn, x0, f0, budget, rng, lb, ub, sigma0):
++    '''One plain full-covariance CMA-ES round started at x0 with sigma0.'''
++    x = np.asarray(x0, dtype=float).copy()
++    f = float(f0)
++    used = 0
++    budget = int(budget)
++    dim = int(x.size)
++    if budget <= 0 or dim <= 0:
++        return x, f, used
++
++    lam = int(max(4, min(4 + int(3.0 * np.log(dim)), 2 * dim + 10)))
++    mu = max(1, lam // 2)
++    w = np.log(mu + 0.5) - np.log(np.arange(1, mu + 1.0))
++    w = w / np.sum(w)
++    mueff = 1.0 / float(np.sum(w * w))
++    cc = (4.0 + mueff / dim) / (dim + 4.0 + 2.0 * mueff / dim)
++    cs = (mueff + 2.0) / (dim + mueff + 5.0)
++    damps = 1.0 + 2.0 * max(0.0, np.sqrt((mueff - 1.0) / (dim + 1.0)) - 1.0) + cs
++    ccov = 2.0 / ((dim + 1.3) ** 2 + mueff)
++    chi_n = np.sqrt(dim) * (1.0 - 1.0 / (4.0 * dim) + 1.0 / (21.0 * dim * dim))
++
++    m = x.copy()
++    sigma = float(sigma0) if np.isfinite(sigma0) and sigma0 > 0 else 1e-3
++    C = np.eye(dim)
++    pc = np.zeros(dim)
++    ps = np.zeros(dim)
++    gen = 0
++
++    while used < budget:
++        gen += 1
++        try:
++            vals, B = np.linalg.eigh(C)
++        except Exception:
++            break
++        D = np.sqrt(np.clip(vals, 1e-20, None))
++        z = rng.randn(lam, dim)
++        arx = m + sigma * ((z * D) @ B.T)
++        n_take = int(min(lam, budget - used))
++        arf = np.full(lam, np.inf)
++        for k in range(n_take):
++            cand = arx[k] if np.all(np.isfinite(arx[k])) else m.copy()
++            cand = _reflect(cand, lb, ub)
++            used += 1
++            v = _safe_eval(eval_fn, cand)
++            if np.isfinite(v):
++                arf[k] = v
++                arx[k] = cand
++                if v < f:
++                    f = v
++                    x = cand.copy()
++        if n_take < lam:
++            break
++        order = np.argsort(arf)
++        if not np.isfinite(arf[order[0]]):
++            break
++
++        sel = arx[order[:mu]]
++        y = (sel - m) / sigma
++        m_old = m
++        m = m_old + sigma * np.sum(w[:, None] * y, axis=0)
++        if not np.all(np.isfinite(m)):
++            break
++        yw = (m - m_old) / sigma
++        Cinv_yw = B @ ((B.T @ yw) / D)
++        ps = (1.0 - cs) * ps + np.sqrt(cs * (2.0 - cs) * mueff) * Cinv_yw
++        sigma = float(sigma * np.exp((cs / damps) * (np.linalg.norm(ps) / chi_n - 1.0)))
++        sigma = max(sigma, 1e-14)
++
++        denom = np.sqrt(max(1e-12, 1.0 - (1.0 - cs) ** (2 * gen)))
++        hsig = 1.0
++        if np.linalg.norm(ps) / denom >= (1.4 + 2.0 / (dim + 1.0)) * chi_n:
++            hsig = 0.0
++        pc = (1.0 - cc) * pc + hsig * np.sqrt(cc * (2.0 - cc) * mueff) * yw
++
++        rank_mu = np.tensordot(w, y[:, :, None] * y[:, None, :], axes=(0, 0))
++        C = (1.0 - ccov) * C + ccov * (
++            np.outer(pc, pc) / mueff + (1.0 - 1.0 / mueff) * rank_mu
++        ) + (1.0 - hsig) * cc * (2.0 - cc) * C
++        C = 0.5 * (C + C.T)
++        if not np.all(np.isfinite(C)):
++            C = np.eye(dim)
++
++    return x, f, used
++
++
++def _axis_sweep(eval_fn, x0, f0, budget, rng, lb, ub, step0=0.05):
++    '''Multi-scale accept-only coordinate sweep (halves step on a failed round).'''
++    x = np.asarray(x0, dtype=float).copy()
++    f = float(f0)
++    used = 0
++    budget = int(budget)
++    dim = int(x.size)
++    if budget <= 0 or dim <= 0:
++        return x, f, used
++    span = np.where(ub > lb, ub - lb, 1.0)
++    step = float(step0) * span
++    too_small = 1e-10 * max(1.0, float(np.max(span)))
++    fails = 0
++    while used < budget:
++        improved = False
++        for d in rng.permutation(dim):
++            if used >= budget:
++                break
++            for sign in (1.0, -1.0):
++                if used >= budget:
++                    break
++                cand = x.copy()
++                cand[d] = np.clip(cand[d] + sign * step[d], lb[d], ub[d])
++                used += 1
++                v = _safe_eval(eval_fn, cand)
++                if np.isfinite(v) and v < f:
++                    x, f = cand, v
++                    improved = True
++                    break
++        if not improved:
++            step = step * 0.5
++            fails += 1
++            if float(np.max(step)) < too_small or fails > 60:
++                break
++    return x, f, used
++
++
++def multistart_polish(eval_fn, x0, f0, budget, rng, lb, ub,
++                      sigma_scales=(0.10, 0.03, 0.01), cma_share=0.7):
++    '''Accept-only terminal polish. Never returns f worse than f0.'''
++    x = np.asarray(x0, dtype=float).copy()
++    f = float(f0)
++    used = 0
++    budget = int(budget)
++    if budget <= 0 or x.ndim != 1 or not np.isfinite(f):
++        return x, f, 0
++
++    lb = np.asarray(lb, dtype=float)
++    ub = np.asarray(ub, dtype=float)
++    span = np.where(ub > lb, ub - lb, 1.0)
++    span_mean = float(np.mean(span))
++    if not np.isfinite(span_mean) or span_mean <= 0:
++        span_mean = 1.0
++
++    dim = int(x.size)
++    cma_budget = int(max(0.0, min(1.0, float(cma_share))) * budget)
++    n_res = max(1, len(sigma_scales))
++    per_round = max(4 * dim, cma_budget // n_res)
++
++    for si, sc in enumerate(sigma_scales):
++        if used >= cma_budget:
++            break
++        b = int(min(per_round, cma_budget - used))
++        if b <= 0:
++            break
++        c0 = _reflect(x, lb, ub)
++        nx, nf, u = _cma_round(eval_fn, c0, f, b, rng, lb, ub, float(sc) * span_mean)
++        used += u
++        if np.isfinite(nf) and nf < f:
++            x, f = np.asarray(nx, dtype=float), float(nf)
++
++    rem = budget - used
++    if rem > 0:
++        nx, nf, u = _axis_sweep(eval_fn, x, f, rem, rng, lb, ub, 0.05)
++        used += u
++        if np.isfinite(nf) and nf < f:
++            x, f = np.asarray(nx, dtype=float), float(nf)
++
++    return x, f, used

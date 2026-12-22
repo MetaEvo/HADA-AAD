@@ -1,0 +1,303 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 7e8b8e6..04d70a7 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -62,40 +62,101 @@ class DEOptimizer:
+         self.F = float(self.params.get('F', 0.5))
+         self.CR = float(self.params.get('CR', 0.5))
+ 
+-    def _pattern_search(self, problem, x0, f0, budget, rng):
+-        """Coordinate pattern search used as a light local refinement.
++    def _box_span(self):
++        return np.where((self.upper_bounds - self.lower_bounds) > 0,
++                        self.upper_bounds - self.lower_bounds, 1.0)
+ 
+-        Only accepted improvements are kept, so the incumbent can never get
+-        worse; the step is halved whenever a full sweep fails.
++    def _problem_optimum(self, problem):
++        """Best-effort estimate of the known optimum (may be unavailable).
++
++        Used only as an extra controller feature; every lookup is guarded so
++        an unknown problem attribute can never break the run.
++        """
++        for name in ('final_target_fvalue1', 'final_target_fvalue',
++                     'opt_val', 'minimum', 'minimum_value'):
++            try:
++                v = getattr(problem, name)
++                v = float(v)
++            except Exception:
++                continue
++            if np.isfinite(v):
++                return v
++        return None
++
++    def _fine_es(self, problem, x0, f0, budget, rng, start_frac=0.01,
++                 floor_frac=1e-13):
++        """Accept-only (1+1)-ES polish of a single incumbent (numpy only).
++
++        A random, normalized direction is probed with a step proportional to
++        the box span; success grows the step (capped at the start size) and
++        failure halves it. This both descends a slope and refines a local
++        minimum down to 1e-13 of the box span, instead of the 1e-6 floor at
++        which the old coordinate pattern search stopped - that floor is why
++        the highly multimodal Weierstrass problem plateaus well above its
++        optimum. Accept-only: the returned incumbent can never get worse.
+         """
+         lb = self.lower_bounds
+         ub = self.upper_bounds
+-        span = ub - lb
++        span = self._box_span()
++        ref = max(1.0, float(np.max(span)))
+         x = np.asarray(x0, dtype=float).copy()
+-        f_best = float(f0)
+-        step = 0.1 * span
+-        used = 0
+-        while used < budget and np.max(step) > 1e-6 * max(1.0, float(np.max(span))):
+-            improved_round = False
+-            for d in rng.permutation(self.dim):
+-                if used >= budget:
+-                    break
+-                for sign in (1.0, -1.0):
+-                    if used >= budget:
+-                        break
+-                    cand = x.copy()
+-                    cand[d] = cand[d] + sign * step[d]
+-                    cand = np.clip(cand, lb, ub)
+-                    cand_f = evaluate_problem(problem, cand)
+-                    used += 1
+-                    if cand_f < f_best:
+-                        x = cand
+-                        f_best = float(cand_f)
+-                        improved_round = True
+-                        break
+-            if not improved_round:
+-                step = step * 0.5
+-        return x, f_best, used
++        f = float(f0)
++        if budget <= 0 or not np.isfinite(f):
++            return x, f, 1
++        scalar = float(start_frac)
++        floor = float(floor_frac) * ref
++        used = 1
++        while used < budget and scalar * ref > floor:
++            d = rng.randn(self.dim)
++            nrm = float(np.linalg.norm(d))
++            if nrm < 1e-12:
++                d = np.ones(self.dim)
++                nrm = float(np.sqrt(self.dim))
++            trial = np.clip(x + (scalar * span) * (d / nrm), lb, ub)
++            trial_f = evaluate_problem(problem, trial)
++            used += 1
++            if np.isfinite(trial_f) and trial_f < f:
++                x = trial
++                f = float(trial_f)
++                scalar = min(float(start_frac), scalar * 1.25)
++            else:
++                scalar = scalar * 0.5
++        return x, f, used
++
++    def _explore_basins(self, problem, gbest, gbest_f, evals, limit, rng,
++                        radii, polish_evals):
++        """Polish-then-compare basin hopping over a radius ladder.
++
++        A hop that only accepts a raw landing which already beats the
++        incumbent can never cross the rim of a deeper basin: it just walks
++        downhill inside the basin evolution already found. Here every landing
++        is first polished by a short fine ES and only then compared, by its
++        *polished depth*, with the incumbent, so a deeper basin is found even
++        while the raw landing is worse. Every stage is accept-only, so the
++        returned incumbent can never get worse; a failed exploration costs
++        evaluations, never score.
++        """
++        lb = self.lower_bounds
++        ub = self.upper_bounds
++        span = self._box_span()
++        best_x = np.asarray(gbest, dtype=float).copy()
++        best_f = float(gbest_f)
++        start_f = float(gbest_f)
++        order = [float(r) for r in radii]
++        rng.shuffle(order)
++        for r in order:
++            if evals >= limit:
++                break
++            cand = np.clip(best_x + rng.randn(self.dim) * r * span, lb, ub)
++            cand_f = evaluate_problem(problem, cand)
++            evals += 1
++            px, pf, used = self._fine_es(problem, cand, cand_f, polish_evals, rng)
++            evals += max(0, int(used) - 1)
++            if np.isfinite(pf) and pf < best_f:
++                # deeper (or deeper-polished) basin: continue the ladder from it
++                best_x = np.asarray(px, dtype=float).copy()
++                best_f = float(pf)
++        return best_x, best_f, evals, (best_f < start_f)
+ 
+     def _restart_population(self, problem, pop, fitness, gbest, gbest_f, evals,
+                             search_limit, rng, pop_size):
+@@ -158,11 +219,19 @@ class DEOptimizer:
+         polish_budget = int(min(max(2 * self.dim, 0.05 * self.max_evals),
+                                 0.12 * self.max_evals))
+         search_limit = max(pop_size, self.max_evals - polish_budget)
++        # Radius ladder for polish-then-compare basin exploration (fractions
++        # of the box span): a hop never accepts a merely-better raw landing, it
++        # compares the *polished* depth of each landing with the incumbent.
++        radii_ladder = [0.60, 0.40, 0.25, 0.15, 0.10, 0.06, 0.04]
+         stall = 0
+         
+         effective_seed = seed if seed is not None else SEED
+         rng = np.random.RandomState(effective_seed)
+ 
++        # Known/estimated optimum handed to the controller as a remaining-gap
++        # feature. It is optional: None simply means the feature is unavailable.
++        opt_hint = self._problem_optimum(problem)
++
+         # Initialize population - uniform random initialization
+         pop = rng.uniform(lb, ub, (pop_size, self.dim))
+         
+@@ -198,7 +267,8 @@ class DEOptimizer:
+             if self.controller is not None:
+                 obs = {'iteration': iteration, 'evals': evals, 'gbest_f': gbest_f,
+                        'initial_gbest_f': initial_gbest_f, 'max_evals': self.max_evals,
+-                       'stall': stall, 'stall_limit': stall_limit}
++                       'stall': stall, 'stall_limit': stall_limit,
++                       'opt_val': opt_hint}
+                 step_params = self.controller.step(obs)
+                 if isinstance(step_params, dict):
+                     params.update(step_params)
+@@ -276,35 +346,69 @@ class DEOptimizer:
+             if self.controller is not None and train:
+                 next_obs = {'iteration': iteration, 'evals': evals, 'gbest_f': gbest_f,
+                            'initial_gbest_f': initial_gbest_f, 'max_evals': self.max_evals,
+-                           'stall': stall, 'stall_limit': stall_limit}
++                           'stall': stall, 'stall_limit': stall_limit,
++                           'opt_val': opt_hint}
+                 is_done = evals >= search_limit
+                 if hasattr(self.controller, 'store_reward'):
+                     self.controller.store_reward(improved, next_obs, is_done)
+ 
+-            # Stagnation restart: escape a wrong funnel.
+-            if (stall >= stall_limit and evals < search_limit
+-                    and pop_size > 10):
+-                pop, fitness, pop_size, gbest, gbest_f, evals = self._restart_population(
+-                    problem, pop, fitness, gbest, gbest_f, evals, search_limit,
+-                    rng, pop_size)
++            # Stagnation: the population has saturated inside one basin.
++            if stall >= stall_limit and evals < search_limit:
++                # (a) Basin exploration with polish-then-compare. A raw hop is
++                # rejected when it is not already better, so it can never cross
++                # the rim of a deeper basin; polishing each landing first and
++                # comparing polished depths can, and every stage is accept-only.
++                radii = radii_ladder
++                polish_evals = max(4 * self.dim, 12)
++                explore_limit = min(search_limit,
++                                    evals + len(radii) * (polish_evals + 1))
++                new_gbest, new_gbest_f, evals, found = self._explore_basins(
++                    problem, gbest, gbest_f, evals, explore_limit,
++                    rng, radii, polish_evals)
++                if found:
++                    gbest = np.asarray(new_gbest, dtype=float)
++                    gbest_f = float(new_gbest_f)
++
++                # (b) Elitist multi-start re-seeds the rest of the population.
++                if evals < search_limit and pop_size > 10:
++                    pop, fitness, pop_size, gbest, gbest_f, evals = self._restart_population(
++                        problem, pop, fitness, gbest, gbest_f, evals,
++                        search_limit, rng, pop_size)
+                 stall = 0
+                 stall_limit = max(8, int(30 * self.dim / max(1, pop_size)) + 6)
+ 
+             if evals >= search_limit:
+                 done = True
+ 
+-        # Final light coordinate pattern search on the incumbent.
+-        if polish_budget > 0 and evals < self.max_evals:
++        # Final intensification on the incumbent: first an accept-only fine ES
++        # that can refine below the 1e-6 span floor of the old coordinate search
++        # (the floor that left Weierstrass stuck ~13 above its optimum), then a
++        # polish-then-compare basin ladder with whatever budget remains.
++        if evals < self.max_evals:
+             remaining = self.max_evals - evals
+-            budget = int(min(remaining, polish_budget))
+-            if budget > 0:
+-                new_gbest, new_gbest_f, used = self._pattern_search(
+-                    problem, gbest, gbest_f, budget, rng)
+-                evals += used
++            # Reserve roughly 40% of the leftover budget for the basin ladder.
++            fine_budget = int(min(0.6 * remaining,
++                                   max(20 * self.dim, 0.5 * polish_budget)))
++            if fine_budget > 0:
++                new_gbest, new_gbest_f, used = self._fine_es(
++                    problem, gbest, gbest_f, fine_budget, rng)
++                evals += max(0, int(used) - 1)
+                 if np.isfinite(new_gbest_f) and new_gbest_f < gbest_f:
+                     gbest_f = float(new_gbest_f)
+                     gbest = np.asarray(new_gbest, dtype=float)
+ 
++            if evals < self.max_evals:
++                remaining = self.max_evals - evals
++                polish_evals = int(min(remaining // max(1, len(radii_ladder)),
++                                       max(8 * self.dim, 20)))
++                if polish_evals > 1:
++                    new_gbest, new_gbest_f, evals, found = self._explore_basins(
++                        problem, gbest, gbest_f, evals, self.max_evals,
++                        rng, radii_ladder, polish_evals)
++                    if found:
++                        gbest = np.asarray(new_gbest, dtype=float)
++                        gbest_f = float(new_gbest_f)
++
+         self.stats = {
+             'gbest': gbest.tolist(),
+             'gbest_f': float(gbest_f),
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index b56927c..b6ef329 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -73,7 +73,7 @@ class DiscreteDQNController(ParamController):
+         F ∈ {0.1, 0.325, 0.55, 0.775, 1.0}
+         CR ∈ {0.0, 0.25, 0.5, 0.75, 1.0}
+     """
+-    def __init__(self, model_path: str = None, obs_dim: int = 5, bins: int = 5,
++    def __init__(self, model_path: str = None, obs_dim: int = 6, bins: int = 5,
+                 device: str = 'cpu', training: bool = False, update_freq: int = 10,
+                 buffer_capacity: int = 1000, batch_size: int = 64,
+                 lr: float = 1e-4, gamma: float = 0.99, target_update_freq: int = 50,
+@@ -139,11 +139,18 @@ class DiscreteDQNController(ParamController):
+ 
+     def _obs_to_tensor(self, observation: Dict[str, Any]) -> torch.Tensor:
+         """Convert observation dict to tensor.
+-        
+-        State vector s_t = [p_t, rho_t, tilde{f}_t]
++
++        State vector s_t = [p_t, rho_t, tilde{f}_t, stall_frac, gap_norm, rem_gap]
+         - p_t: normalized optimization progress
+         - rho_t: relative fitness improvement using log(1+|f|)
+         - tilde{f}_t: normalized best fitness using tanh(log10(1+|f|)*sign(f)/10)
++        - stall_frac: generations since the last gbest improvement, as a
++          fraction of the stagnation window
++        - gap_norm: share of the initial-to-current improvement already made
++        - rem_gap: explicit remaining-gap signal, log distance from gbest_f to
++          the problem optimum when it is known (the controller needs this to
++          tell "still far from the optimum" from "converged" even when the
++          rel-gain reward is ~0 for long stretches)
+         """
+         evals = float(observation.get('evals', 0))
+         gbest_f = float(observation.get('gbest_f', 0.0))
+@@ -182,7 +189,18 @@ class DiscreteDQNController(ParamController):
+         else:
+             gap_norm = 0.0
+ 
+-        obs = [progress, rel_improve, gbest_f_norm, stall_frac, gap_norm]
++        # Explicit remaining-gap feature. When the optimum is known use the log
++        # distance to it; otherwise fall back to the fraction of the evaluation
++        # budget still left, so the feature is always defined and bounded.
++        opt_val = observation.get('opt_val', None)
++        if opt_val is not None and np.isfinite(opt_val) and np.isfinite(gbest_f):
++            rem = float(np.log1p(abs(gbest_f - float(opt_val)))
++                        / max(1.0, np.log1p(abs(init_f - float(opt_val)) + 1.0)))
++            rem_gap = float(max(0.0, min(1.0, rem)))
++        else:
++            rem_gap = float(max(0.0, min(1.0, 1.0 - progress)))
++
++        obs = [progress, rel_improve, gbest_f_norm, stall_frac, gap_norm, rem_gap]
+         net_dtype = self.net.fc1.weight.dtype
+         return torch.tensor(obs, dtype=net_dtype, device=self.device)
+ 

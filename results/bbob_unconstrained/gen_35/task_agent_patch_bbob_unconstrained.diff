@@ -1,0 +1,175 @@
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index bfe68c8..e7c82cf 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -204,12 +204,24 @@ class DiscreteDQNController(ParamController):
+ 
+     def store_reward(self, reward: float, next_observation: Dict[str, Any], done: bool):
+         """Store a complete transition (obs, action, reward, next_obs, done) in the replay buffer.
+-        
+-        Binary reward function:
+-            R_t = 1 if f_t < f_{t-1} (improved)
+-            R_t = 0 otherwise
++
++        The incoming reward is the optimizer's scale-free relative gain in
++        [-1, 1]. It is clipped and then shifted away from zero by a small
++        magnitude floor, which keeps the TD target informative on plateaus.
+         """
+         # Always track the current sweep return (for both train and test)
++        raw_reward = float(reward)
++        if not np.isfinite(raw_reward):
++            raw_reward = 0.0
++        # Reward shaping: a relative gain can be tiny on a flat plateau. A
++        # small magnitude floor keeps the TD target from collapsing to zero
++        # while preserving the sign; clipping bounds the bootstrapped values.
++        shaped = float(np.clip(raw_reward, -1.0, 1.0))
++        if shaped > 0.0:
++            shaped = min(1.0, shaped + 0.05)
++        elif shaped < 0.0:
++            shaped = max(-1.0, shaped - 0.05)
++        reward = shaped
+         self.current_sweep_reward += reward
+         
+         if not self.training:
+diff --git a/metabbo/shade_core.py b/metabbo/shade_core.py
+index 95782d2..69e016c 100644
+--- a/metabbo/shade_core.py
++++ b/metabbo/shade_core.py
+@@ -279,53 +279,89 @@ class ShadeOptimizer:
+ 
+     # --------------------------------------------------------- terminal polish
+     def _terminal_polish(self, problem, gbest, gbest_f, evals, rng, span):
+-        """Accept-only local polish: (1+1)-ES with 1/5 step control, then a
+-        cheap coordinate pattern search.  Never accepts a worse point, so the
+-        score can only go up relative to the SHADE phase."""
+-        x = np.asarray(gbest, dtype=float).copy()
+-        f = float(gbest_f)
+-        sigma = 0.05 * span
+-        wins = 0
+-        trials = 0
+-        while evals < self.max_evals:
+-            y = self._reflect(x + sigma * rng.randn(self.dim))
+-            yf = self._eval(problem, y)
+-            evals += 1
+-            trials += 1
+-            if yf < f:
+-                x, f = y, float(yf)
+-                wins += 1
+-            if trials % (2 * self.dim) == 0:
+-                rate = wins / float(trials)
+-                sigma = sigma * (1.6 if rate > 0.2 else 0.6)
+-                sigma = np.maximum(sigma, 1e-12 * span)
+-                wins = 0
+-                trials = 0
+-
+-        # Coordinate pattern search with a shrinking step (cheap, derivative-free).
+-        step = 0.02 * span
+-        while evals < self.max_evals:
+-            improved = False
+-            for j in range(self.dim):
+-                if evals >= self.max_evals:
+-                    break
+-                base = x[j]
+-                for sign in (1.0, -1.0):
+-                    if evals >= self.max_evals:
+-                        break
+-                    z = x.copy()
+-                    z[j] = base + sign * step[j]
+-                    z = self._reflect(z)
+-                    zf = self._eval(problem, z)
+-                    evals += 1
+-                    if zf < f:
+-                        x, f = z, float(zf)
+-                        improved = True
+-                        break
+-            if not improved:
+-                step = step * 0.5
+-                if float(np.max(step)) < 1e-10 * float(np.max(span)):
+-                    break
+-        return x, f, evals
++        """Accept-only local polish: a compact full-covariance CMA-ES.
++
++        A learned covariance follows rotated, non-separable valleys (f16) that
++        an axis-aligned pattern search only crawls along.  Never accepts a
++        worse point than the input, so the score can only go up relative to
++        the SHADE phase."""
++        max_evals = int(self.max_evals)
++        if evals >= max_evals:
++            return gbest, gbest_f, evals
++        dim = self.dim
++        span_arr = np.where(np.asarray(span) > 0, span, 1.0)
++        span_mean = float(np.mean(span_arr)) or 1.0
++
++        best_x = np.asarray(gbest, dtype=float).copy()
++        best_f = float(gbest_f)
++
++        # Compact (mu/mu_w, lambda)-CMA-ES: a full covariance matrix is learned
++        # from scratch, so rotated non-separable basins (f16) are followed along
++        # their actual valley axes instead of axis-aligned coordinates.
++        lam = int(max(4, min(4 + int(3.0 * np.log(dim)), 2 * dim + 10)))
++        mu = lam // 2
++        w = np.log(mu + 0.5) - np.log(np.arange(1, mu + 1))
++        w = w / w.sum()
++        mueff = 1.0 / np.sum(w * w)
++
++        cc = (4.0 + mueff / dim) / (dim + 4.0 + 2.0 * mueff / dim)
++        cs = (mueff + 2.0) / (dim + mueff + 5.0)
++        damps = 1.0 + 2.0 * max(0.0, np.sqrt((mueff - 1.0) / (dim + 1.0)) - 1.0) + cs
++        ccov = 2.0 / ((dim + 1.3) ** 2 + mueff)
++        chi_n = np.sqrt(dim) * (1.0 - 1.0 / (4.0 * dim) + 1.0 / (21.0 * dim * dim))
++
++        m = best_x.copy()
++        sigma = 0.10 * span_mean
++        C = np.eye(dim)
++        p_c = np.zeros(dim)
++        p_s = np.zeros(dim)
++        gen = 0
++
++        while evals < max_evals:
++            gen += 1
++            vals, B = np.linalg.eigh(C)
++            D = np.sqrt(np.clip(vals, 1e-20, None))
++            ary = (rng.randn(lam, dim) * D) @ B.T
++            arx = m + sigma * ary
++
++            n_take = min(lam, max_evals - evals)
++            if n_take <= 0:
++                break
++            arf = np.full(lam, np.inf)
++            for k in range(n_take):
++                arx[k] = self._reflect(arx[k])
++                arf[k] = self._eval(problem, arx[k])
++                evals += 1
++                if arf[k] < best_f:
++                    best_f = float(arf[k])
++                    best_x = arx[k].copy()
++            if n_take < lam:
++                break
++
++            order = np.argsort(arf)
++            sel = arx[order[:mu]]
++            y = (sel - m) / sigma
++            m_old = m
++            m_new = m_old + sigma * np.sum(w[:, None] * y, axis=0)
++            y_w = (m_new - m_old) / sigma
++            C_inv_sqrt_yw = B @ ((B.T @ y_w) / D)
++
++            p_s = (1.0 - cs) * p_s + np.sqrt(cs * (2.0 - cs) * mueff) * C_inv_sqrt_yw
++            sigma = sigma * np.exp((cs / damps) * (np.linalg.norm(p_s) / chi_n - 1.0))
++            sigma = max(sigma, 1e-12 * span_mean)
++
++            hsig = 1.0 if (np.linalg.norm(p_s) / np.sqrt(1.0 - (1.0 - cs) ** (2 * gen))
++                           < (1.4 + 2.0 / (dim + 1.0)) * chi_n) else 0.0
++            p_c = (1.0 - cc) * p_c + hsig * np.sqrt(cc * (2.0 - cc) * mueff) * y_w
++            rank_mu = np.tensordot(w, y[:, :, None] * y[:, None, :], axes=(0, 0))
++            C = ((1.0 - ccov) * C
++                 + ccov * (np.outer(p_c, p_c) / mueff
++                           + (1.0 - 1.0 / mueff) * rank_mu)
++                 + (1.0 - hsig) * cc * (2.0 - cc) * C)
++            C = 0.5 * (C + C.T)
++
++            m = m_new
++
++        return best_x, best_f, evals
+ 
+ 

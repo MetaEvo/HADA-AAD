@@ -1,0 +1,348 @@
+diff --git a/findings.md b/findings.md
+index 4025b2d..a82ed79 100644
+--- a/findings.md
++++ b/findings.md
+@@ -55,3 +55,36 @@ Append a short section per generation: what was tried, what worked, what failed,
+   scores stay ~0.99 or tick up, the stale-guide problem was the bottleneck; if
+   they regress, the next lever is making the guide even more prescriptive about
+   exactly which function each mechanism targets. Neither outcome is proven yet.
++
++## Generation 36 (reviewing gen_35 of run generate_20261114_030528_051456)
++- Recorded scores (report.json / predictions.csv, this is data not reasoning):
++  gen_35 validate mean 0.9949 on 8 train functions, multi_seed_report std 0.0
++  with a single seed (42). Per-function: f1 1.0, f2 1.0, f5 1.0, f12 1.0,
++  f8 0.9999, f10 0.9992, f11 0.9971, f15 0.9630. So the entire residual train
++  loss is f15 (two-thirds) plus a little f11/f10; nothing else is below 0.9999.
++  f15 is the Rastrigin-style rugged function and its prediction is 1037.77 vs
++  opt 1000 (0.963) -- i.e. the incumbent sits ~38 above the optimum, a local
++  basin, not a fine-tune issue.
++- Caveat (reasoning): one seed and 8 functions, so f15=0.963 could be
++  seed luck; do NOT read the 0.963 as a stable truth, but it is the only
++  consistent non-perfect entry, so it is the best available lead.
++- Diagnosis (reasoning): the recorded diffs show generations mostly tune
++  ec_algorithm/meta_learning locally (gen_35 = a full-covariance CMA terminal
++  polish + reward floor, and that scored 0.9949, same as gen_27). The remaining
++  f15 loss is NOT a step-size problem inside one smooth basin; it is hopping a
++  periodic lattice / wrong basin with an accept-only endgame.
++- Action taken this generation: created /hada/hada_ext_endgame.py exporting
++  endgame_polish() = sep-CMA polish (smooth ill-conditioned valleys) then
++  multi-scale coordinate probes at 0.2/5e-2/1e-2/1e-3 of the box span (hops
++  Rastrigin lattice instead of crawling), strictly accept-only, numpy-only, box
++  inferred from the problem or a box around x0, returns (x, f, used). Rewrote
++  the task_agent instruction to name this helper and prescribe REplacing the
++  existing local polish with it; added a matching section to
++  hada_ext_scaling_guide.md.
++- Hypothesis for next gen: giving the blind task agent a runnable, accept-only
++  polish that can hop a periodic basin raises f15 (and can only ever raise, not
++  lower, any per-function score because worse points are rejected), so the mean
++  should be >=0.9949. If f15 stays 1037-ish, the lattice hop is too small and
++  the next lever is a coarse basin jump (e.g. restart mean offset by half a lattice period); if
++  the mean drops, the wiring broke the incumbent that was already good and the
++  next lever is leaving the SHADE phase's own terminal polish intact.
+diff --git a/hada_ext_scaling_guide.md b/hada_ext_scaling_guide.md
+index d79e5a6..c2e5dca 100644
+--- a/hada_ext_scaling_guide.md
++++ b/hada_ext_scaling_guide.md
+@@ -3,6 +3,16 @@
+ The validation mean is already ~0.99. A whole-run rewrite usually REGRESSES it.
+ Small, surgical, low-risk changes win here. Choose ONE mechanism below.
+ 
++## Ready-made helper: hada_ext_endgame.py
++`endgame_polish(problem, x0, f0, budget, rng, lb=None, ub=None) -> (x, f, used)`
++is an accept-only, numpy-only endgame polish. It runs a diagonal CMA-ES first
++(follows rotated / ill-conditioned valleys: ellipsoid, discus) and then
++multi-scale coordinate probes (0.2, 5e-2, 1e-2, 1e-3 of the box span) so a
++periodic lattice/basin (Rastrigin, step-ellipsoid) is hopped rather than
++crawled. It never returns a worse objective than f0 and infers the box from
++`problem.lower_bounds/upper_bounds` (falling back to a box around x0). Wire it in
++replacing the existing polish and add the returned `used` to the eval counter.
++
+ ## Low-risk low-level search ideas (ec_algorithm.py)
+ 1. SHADE success-history adaptation. Maintain memories M_F, M_CR updated from
+    the fraction of successful trials each generation (Lehmer mean of successful
+diff --git a/task_agent.py b/task_agent.py
+index 0486d9e..208f368 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -55,10 +55,12 @@ Be aware: you cannot execute the code. You design blind, and the harness trains
+ scores the algorithm after you finish. So make the change you are most confident in,
+ keep it runnable, and don't leave debugging output in the algorithm.
+ 
+-Read `/hada/hada_ext_bbob_guide.md` AND `/hada/hada_ext_scaling_guide.md`
+-before choosing a direction. The first guide records the scoring formula and
+-the CURRENT recorded status; the second lists concrete low-risk mechanisms.
+-They are guides, not laws; you may test alternatives.
++Read `/hada/hada_ext_bbob_guide.md`, `/hada/hada_ext_scaling_guide.md` AND
++`/hada/hada_ext_endgame.py` before choosing a direction. The first guide records
++the scoring formula and the CURRENT recorded status; the second lists concrete
++low-risk mechanisms; the third is a ready-to-use, accept-only endgame polish
++module you can wire in instead of re-typing a local search. They are guides, not
++laws; you may test alternatives.
+ 
+ IMPORTANT: the validation mean is already ~0.99, so most of the easy gains are
+ banked. Multimodal f6/f16 were fixed generations ago - do NOT spend this run
+@@ -70,9 +72,19 @@ endgame population decay, or a safe deterministic controller fallback) and
+ keep the existing multi-funnel logic intact. Change the low-level search OR the
+ learning layer, whichever the guide suggests is least risky; alternate layers
+ over successive runs.
++
++CONCRETE ENDGAME WIRING (preferred low-level move): `hada_ext_endgame.py`
++exports `endgame_polish(problem, x0, f0, budget, rng, lb=None, ub=None)` which
++returns `(x, f, used)`. It is strictly accept-only, numpy-only, and infers the
++box from `problem.lower_bounds/upper_bounds` (falling back to a box around x0),
++so it never raises and never regresses the incumbent. Replace the existing
++local/pattern polish call in the search layer with a call to it, using the
++remaining budget, and increment the eval counter by the returned `used`. Keep
++points 1-5 below and keep the returned incumbent; do NOT add a second polish
++that can accept worse points.
+ {prev_context}
+ Rules:
+-1. Read the source code first (including `/hada/hada_ext_bbob_guide.md` and `/hada/hada_ext_scaling_guide.md`).
++1. Read the source code first (including `/hada/hada_ext_bbob_guide.md`, `/hada/hada_ext_scaling_guide.md`, and `/hada/hada_ext_endgame.py`).
+ 2. Apply the change with the `editor` tool: `str_replace` for an existing file, `insert` for adding lines. Reading files is not a change. Prefer several small, targeted edits over one large rewrite; a large `new_str` is the usual cause of malformed tool calls.
+ 3. One coherent change; keep the code runnable and keep signatures matching their callers. Check the constraints in the guide; the domain harness constructs your classes and reads specific keys.
+ 4. Change only what is needed, and keep `domains/{domain}/` read-only: it defines how your algorithm is scored and must not be altered.
+diff --git a/hada_ext_endgame.py b/hada_ext_endgame.py
+new file mode 100644
+index 0000000..6a8d5d5
+--- /dev/null
++++ b/hada_ext_endgame.py
+@@ -0,0 +1,238 @@
++"""Accept-only endgame polish helpers for BBOB unconstrained (inherited helper).
++
++Why this file exists
++The recorded scores show the DE explores well but the last-percent is lost in the
++*endgame*: on smooth ill-conditioned functions (ellipsoid/discus) the final point
++is still far from the optimum in absolute terms, and on rugged lattice-like
++functions (Rastrigin) a fixed small coordinate step can only crawl inside one
++basin.  Two cheap, derivative-free, accept-only mechanisms address both:
++
++  1. sep_cma_polish        - diagonal CMA-ES (one step size per coordinate).
++  2. multiscale_coord_polish - coordinate probes at SEVERAL step magnitudes
++                               (0.2, 5e-2, 1e-2, 1e-3 of the box span) so a
++                               periodic lattice/basin can be hopped, not crawled.
++
++Both only ever accept a strict improvement over the incumbent, so the returned
++objective can never be worse than the input one.  Bounds are inferred from the
++problem when available, otherwise a generous box around x0 is used, so a caller
++that does not expose lb/ub can still use these safely.
++
++Minimal integration into metabbo (patch nothing else):
++
++    try:
++        from hada_ext_endgame import endgame_polish
++    except Exception:
++        endgame_polish = None
++    ...
++    if endgame_polish is not None:
++        remaining = int(self.max_evals) - int(evals)
++        if remaining > 0:
++            gbest, gbest_f, used = endgame_polish(problem, gbest, gbest_f,
++                                                  remaining, rng)
++            evals += used
++
++Everything is numpy-only and never raises on shape issues.
++"""
++
++import numpy as np
++
++
++def evaluate_problem(problem, x):
++    """Same contract as metabbo/ec_algorithm.py::evaluate_problem."""
++    if not isinstance(x, np.ndarray):
++        x = np.asarray(x, dtype=float)
++    if hasattr(problem, 'func'):
++        if x.ndim == 1:
++            x = x.reshape(1, -1)
++        return float(np.mean(np.array(problem.func(x)).flatten()))
++    return float(problem(x))
++
++
++def reflect_into_box(z, lb, ub):
++    """Reflect a point back into [lb, ub] (mirror, not collapse to boundary)."""
++    z = np.asarray(z, dtype=float).copy()
++    span = np.where((ub - lb) > 0, ub - lb, 1.0)
++    hi = z > ub
++    if np.any(hi):
++        z[hi] = ub[hi] - ((z[hi] - ub[hi]) % span[hi])
++    lo = z < lb
++    if np.any(lo):
++        z[lo] = lb[lo] + ((lb[lo] - z[lo]) % span[lo])
++    return np.clip(z, lb, ub)
++
++
++def _box_for(problem, x0, lb, ub):
++    """Best-effort bounds: explicit > problem attributes > box around x0."""
++    dim = int(np.size(x0))
++    if lb is not None and ub is not None:
++        lb = np.broadcast_to(np.asarray(lb, dtype=float), (dim,)).copy()
++        ub = np.broadcast_to(np.asarray(ub, dtype=float), (dim,)).copy()
++        return lb, ub
++    pairs = (('lower_bounds', 'upper_bounds'), ('lb', 'ub'),
++             ('lower', 'upper'), ('_lb', '_ub'))
++    for aname, bname in pairs:
++        if getattr(problem, aname, None) is not None and getattr(problem, bname, None) is not None:
++            try:
++                a = np.broadcast_to(np.asarray(getattr(problem, aname), dtype=float), (dim,))
++                b = np.broadcast_to(np.asarray(getattr(problem, bname), dtype=float), (dim,))
++                if np.all(b > a):
++                    return a.copy(), b.copy()
++            except Exception:
++                pass
++    span = np.abs(np.asarray(x0, dtype=float)) + 1.0
++    return np.asarray(x0, dtype=float) - 5.0 * span, np.asarray(x0, dtype=float) + 5.0 * span
++
++
++def sep_cma_polish(problem, x0, f0, budget, lb, ub, rng, restarts=2):
++    """Diagonal-CMA-ES refinement.  Accept-only on the returned incumbent."""
++    budget = int(budget)
++    x0 = np.asarray(x0, dtype=float)
++    if budget <= 0 or x0.ndim != 1:
++        return x0.copy(), float(f0), 0
++    dim = int(x0.size)
++
++    span = np.where((ub - lb) > 0, ub - lb, 1.0)
++    span_mean = float(np.mean(span)) or 1.0
++
++    best_x = reflect_into_box(x0, lb, ub)
++    best_f = float(f0)
++    used = 0
++
++    lam = int(max(4, 4 + int(3.0 * np.log(dim))))
++    mu = max(1, lam // 2)
++    w = np.log(mu + 0.5) - np.log(np.arange(1, mu + 1.0))
++    w = w / np.sum(w)
++    mueff = 1.0 / float(np.sum(w * w))
++
++    cc = (4.0 + mueff / dim) / (dim + 4.0 + 2.0 * mueff / dim)
++    cs = (mueff + 2.0) / (dim + mueff + 5.0)
++    damps = 1.0 + 2.0 * max(0.0, np.sqrt((mueff - 1.0) / (dim + 1.0)) - 1.0) + cs
++    ccov = 2.0 / ((dim + 1.3) ** 2 + mueff)
++    chi_n = np.sqrt(dim) * (1.0 - 1.0 / (4.0 * dim) + 1.0 / (21.0 * dim * dim))
++
++    m = best_x.copy()
++    sigma = 0.10 * span_mean
++    Cd = np.ones(dim, dtype=float)
++    p_c = np.zeros(dim)
++    p_s = np.zeros(dim)
++    gen = 0
++
++    while used < budget:
++        gen += 1
++        D = np.sqrt(np.clip(Cd, 1e-20, None))
++        arx = m + sigma * rng.randn(lam, dim) * D
++        n_take = min(lam, budget - used)
++        arf = np.full(lam, np.inf)
++        ok = True
++        for k in range(n_take):
++            arx[k] = reflect_into_box(arx[k], lb, ub)
++            v = evaluate_problem(problem, arx[k])
++            used += 1
++            if not np.isfinite(v):
++                ok = False
++                continue
++            arf[k] = float(v)
++            if arf[k] < best_f:
++                best_f = float(arf[k])
++                best_x = arx[k].copy()
++        if n_take < lam or not ok:
++            break
++        order = np.argsort(arf)
++        if not np.isfinite(arf[order[0]]):
++            break
++        sel = arx[order[:mu]]
++        y = (sel - m) / sigma
++        y_s = y / D
++        m_old = m
++        m = m_old + sigma * np.sum(w[:, None] * y, axis=0)
++        y_w = (m - m_old) / sigma
++        y_w_s = y_w / D
++
++        p_s = (1.0 - cs) * p_s + np.sqrt(cs * (2.0 - cs) * mueff) * y_w_s
++        sigma = float(sigma * np.exp((cs / damps) * (np.linalg.norm(p_s) / chi_n - 1.0)))
++        sigma = max(sigma, 1e-12 * span_mean)
++
++        hsig = 1.0
++        if np.linalg.norm(p_s) / np.sqrt(1.0 - (1.0 - cs) ** (2 * gen)) >= (
++                1.4 + 2.0 / (dim + 1.0)) * chi_n:
++            hsig = 0.0
++        p_c = (1.0 - cc) * p_c + hsig * np.sqrt(cc * (2.0 - cc) * mueff) * y_w_s
++
++        rank_mu = np.sum(w[:, None] * (y_s * y_s), axis=0)
++        Cd = (1.0 - ccov) * Cd + ccov * (p_c ** 2 + (1.0 - 1.0 / mueff) * rank_mu)
++        Cd = np.clip(Cd, 1e-20, None)
++
++        # A collapsed step size with budget left means the basin is exhausted:
++        # re-seed the mean near the incumbent at a larger scale and continue.
++        if sigma < 1e-10 * span_mean and used < budget and restarts > 0:
++            restarts -= 1
++            sigma = 0.25 * span_mean
++            m = reflect_into_box(best_x + 0.3 * span_mean * rng.randn(dim), lb, ub)
++            Cd = np.ones(dim, dtype=float)
++            p_c = np.zeros(dim)
++            p_s = np.zeros(dim)
++            gen = 0
++
++    return best_x, best_f, used
++
++
++def multiscale_coord_polish(problem, x0, f0, budget, lb, ub, rng,
++                            scales=(0.2, 5e-2, 1e-2, 1e-3), sweeps_per_scale=6):
++    """Coordinate probes at several step magnitudes, coarse to fine, accept-only."""
++    budget = int(budget)
++    x = reflect_into_box(x0, lb, ub)
++    f = float(f0)
++    used = 0
++    if budget <= 0:
++        return x, f, 0
++    dim = int(x.size)
++    span = np.where((ub - lb) > 0, ub - lb, 1.0)
++
++    for sc in scales:
++        step = float(sc) * span
++        for _ in range(int(sweeps_per_scale)):
++            if used >= budget:
++                break
++            improved_any = False
++            for j in rng.permutation(dim):
++                if used >= budget:
++                    break
++                base = x[j]
++                for sign in (1.0, -1.0):
++                    if used >= budget:
++                        break
++                    z = x.copy()
++                    z[j] = base + sign * step[j]
++                    z = reflect_into_box(z, lb, ub)
++                    zf = evaluate_problem(problem, z)
++                    used += 1
++                    if np.isfinite(zf) and zf < f:
++                        x = z
++                        f = float(zf)
++                        improved_any = True
++                        break
++            if not improved_any:
++                break
++        if used >= budget:
++            break
++    return x, f, used
++
++
++def endgame_polish(problem, x0, f0, budget, rng, lb=None, ub=None, cma_share=0.55):
++    """sep-CMA first (smooth ill-conditioned valleys), then multi-scale probes."""
++    budget = int(budget)
++    x0 = np.asarray(x0, dtype=float)
++    if budget <= 0 or x0.ndim != 1:
++        return x0.copy(), float(f0), 0
++    lb, ub = _box_for(problem, x0, lb, ub)
++
++    cma_budget = int(max(0, round(cma_share * budget)))
++    cma_budget = min(cma_budget, budget)
++    x_b, f_b, used = sep_cma_polish(problem, x0, f0, cma_budget, lb, ub, rng)
++    rem = budget - used
++    if rem > 0:
++        x2, f2, u2 = multiscale_coord_polish(problem, x_b, f_b, rem, lb, ub, rng)
++        used += u2
++        if np.isfinite(f2) and f2 < f_b:
++            x_b, f_b = x2, float(f2)
++    return x_b, float(f_b), int(used)

@@ -1,0 +1,114 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 245d24f..e63a698 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -149,6 +149,15 @@ class DEOptimizer:
+         # it: shrink on a failed probe, grow on an accepted one.
+         dirs = np.eye(n)
+         steps = np.full(n, 0.1)
++        # N8: diagonal preconditioner for the polish directions. It starts at
++        # the identity (so the first sweep is byte-for-byte the N6 behaviour)
++        # and after every sweep that improves the incumbent it is rebuilt from
++        # the per-axis magnitude of the accepted displacement. Steep axes get
++        # a proportionally smaller stretch and flat/flat axes keep the large
++        # one. It is applied to the *direction* of each probe and the result
++        # is renormalised to unit length, so the per-direction step magnitudes
++        # N6 adapts keep exactly the same meaning.
++        precond = np.ones(n)
+         used = 0
+         min_step = 1e-8
+         while used < budget and float(np.max(steps)) > min_step:
+@@ -158,7 +167,17 @@ class DEOptimizer:
+             for k in range(n):
+                 if used >= budget:
+                     break
+-                u = dirs[k]
++                # N8: diagonal preconditioning of the probe direction. The
++                # stored direction is re-oriented by the per-axis scale and
++                # renormalised, so a rotated ridge is followed in the scaled
++                # coordinate system while a coordinate axis stays unit and
++                # unchanged.
++                u = precond * dirs[k]
++                un = float(np.linalg.norm(u))
++                if un > 1e-12:
++                    u = u / un
++                else:
++                    u = dirs[k]
+                 step = float(steps[k])
+                 gain = 0.0
+                 improved_slot = False
+@@ -209,6 +228,20 @@ class DEOptimizer:
+                 norm = float(np.linalg.norm(delta))
+                 if norm > 1e-10:
+                     new_dir = delta / norm
++                    # N8: refresh the per-axis diagonal scale from this accepted
++                    # displacement. Axes that moved a lot are the flat/soft
++                    # directions (they can afford a large step), so the stored
++                    # preconditioner shrinks the steep axes' share instead of
++                    # paying them the same scale as the soft axes. The update is
++                    # bounded and non-negative, so it can never underflow to a
++                    # zero probe.
++                    adisp = np.abs(delta)
++                    amax = float(np.max(adisp)) if adisp.size > 0 else 0.0
++                    if np.isfinite(amax) and amax > 1e-12:
++                        precond = 0.6 * precond + 0.4 * (adisp / amax + 0.05)
++                        pm = float(np.max(precond))
++                        if np.isfinite(pm) and pm > 1e-9:
++                            precond = precond / pm
+                     worst = int(np.argmin(gains)) if len(gains) == n else 0
+                     dirs[worst] = new_dir
+                     # the conjugate slot inherits the magnitude of the
+@@ -216,7 +249,16 @@ class DEOptimizer:
+                     steps[worst] = float(min(0.5, max(min_step, norm)))
+                     pattern_step = float(max(steps[worst], min_step))
+                     if used < budget:
+-                        y_try = np.clip(y + pattern_step * new_dir, 0.0, 1.0)
++                        # N8: the pattern move also uses the preconditioned,
++                        # renormalised direction so it follows the same scaled
++                        # ridge as the probes that found the displacement.
++                        u_pat = precond * new_dir
++                        pn = float(np.linalg.norm(u_pat))
++                        if pn > 1e-12:
++                            u_pat = u_pat / pn
++                        else:
++                            u_pat = new_dir
++                        y_try = np.clip(y + pattern_step * u_pat, 0.0, 1.0)
+                         f_try = evaluate_problem(problem, to_x(y_try))
+                         used += 1
+                         if f_try < fy:
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index fb1b25a..5c00cc4 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -266,8 +266,10 @@ class DiscreteDQNController(ParamController):
+ 
+     def _train_step(self) -> float:
+         """Perform one DQN training step on a batch from the replay buffer.
+-        
+-        Minimizes TD loss: L(theta) = E[(Q_theta(s,a) - y)^2]
++
++        Minimizes the Huber (smooth-L1) TD loss (M6): quadratic for small
++        TD errors and linear for large ones, so the small relative reward of
++        M1 is not swamped by the bootstrapped Q magnitudes.
+         where y = R + gamma * (1 - done) * max_a' Q_theta-(s', a')
+         """
+         batch = self.rng.choice(len(self.replay_buffer), self.batch_size, replace=False).tolist()
+@@ -287,7 +289,17 @@ class DiscreteDQNController(ParamController):
+             q_next_max = q_next.max(1)[0]
+             target = rew_b + self.gamma * (1.0 - done_b) * q_next_max
+ 
+-        loss = F.mse_loss(q_sa, target)
++        # M6: loss-scale normalisation. M1's reward is a RELATIVE gain, which
++        # on a saturated basin is ~1e-3, while the TD target bootstraps at
++        # gamma=0.99 over hundreds of steps, so the Q magnitudes swamp the
++        # reward signal and plain MSE ends up fitting the target's scale
++        # rather than the reward's. A Huber (smooth-L1) loss is the standard
++        # fix: quadratic for small TD errors (the reward-dominated regime)
++        # and linear for large errors (the bootstrap-dominated regime), so a
++        # few high-magnitude targets cannot flatten the reward gradient. No
++        # API change: the stored reward and `current_sweep_reward` stay plain
++        # floats in [0, 1]; only the loss function changes.
++        loss = F.smooth_l1_loss(q_sa, target)
+         self.optimizer.zero_grad()
+         loss.backward()
+         torch.nn.utils.clip_grad_norm_(self.net.parameters(), self.max_grad_norm)

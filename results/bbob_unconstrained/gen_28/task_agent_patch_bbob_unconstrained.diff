@@ -1,0 +1,178 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 62bc14b..d1271ee 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -183,6 +183,109 @@ class DEOptimizer:
+                 trials = 0
+         return x, f, used
+ 
++    def _axis_polish(self, problem, x, f, budget, rng):
++        """Accept-only per-axis polish for narrow multimodal basins.
++
++        Two stages, both accept-only so the incumbent can never get worse:
++
++        1. Independent per-axis MIRRORED (1+1)-ES with a per-coordinate 1/5
++           success rule. A single shared full-space sigma (the old polish) is
++           too noisy on a narrow basin: here every axis carries its own step
++           and is probed as a +/- pair, so the success/step adaptation is a
++           clean per-coordinate descent signal.
++
++        2. Coordinate secant / diagonal quasi-Newton sweep: central
++           differences along each coordinate give a gradient and a diagonal
++           curvature estimate, and a clipped Newton step is tried. This
++           shapes the search to the anisotropic, narrow curvature of f16
++           without ever forming a full Hessian.
++        """
++        lb = self.lower_bounds
++        ub = self.upper_bounds
++        span = np.where(ub > lb, ub - lb, 1.0)
++        x = np.asarray(x, dtype=float).copy()
++        f = float(f)
++        dim = self.dim
++        used = 0
++
++        # ---- Stage 1: independent per-axis mirrored 1/5-rule ES -----------
++        sigma = 0.05 * span
++        succ = np.zeros(dim)
++        prob = np.zeros(dim)
++        stage1 = int(0.6 * budget)
++        while used < stage1:
++            d = int(rng.randint(dim))
++            step = sigma[d]
++            moved = False
++            cand = x.copy()
++            cand[d] = np.clip(cand[d] + step, lb[d], ub[d])
++            used += 1
++            cf = evaluate_problem(problem, cand)
++            if cf < f:
++                x, f = cand, float(cf)
++                moved = True
++            if used < budget:
++                cand = x.copy()
++                cand[d] = np.clip(cand[d] - step, lb[d], ub[d])
++                used += 1
++                cf = evaluate_problem(problem, cand)
++                if cf < f:
++                    x, f = cand, float(cf)
++                    moved = True
++            prob[d] += 1.0
++            if moved:
++                succ[d] += 1.0
++            if prob[d] >= 3:
++                rate = succ[d] / prob[d]
++                sigma[d] *= 1.6 if rate > 0.2 else 0.5
++                sigma[d] = float(np.clip(sigma[d], 1.0e-12 * span[d], 0.5 * span[d]))
++                succ[d] = 0.0
++                prob[d] = 0.0
++
++        # ---- Stage 2: coordinate secant / diagonal quasi-Newton -----------
++        h = 0.05 * span
++        while used < budget:
++            improved_round = False
++            for d in rng.permutation(dim):
++                d = int(d)
++                if used >= budget:
++                    break
++                hm = x.copy()
++                hm[d] = np.clip(hm[d] - h[d], lb[d], ub[d])
++                used += 1
++                fm = evaluate_problem(problem, hm)
++                if fm < f:
++                    x, f = hm, float(fm)
++                    improved_round = True
++                    continue
++                if used >= budget:
++                    break
++                hp = x.copy()
++                hp[d] = np.clip(hp[d] + h[d], lb[d], ub[d])
++                used += 1
++                fp = evaluate_problem(problem, hp)
++                if fp < f:
++                    x, f = hp, float(fp)
++                    improved_round = True
++                    continue
++                g = (fp - fm) / (2.0 * h[d] + 1e-30)
++                curv = (fp - 2.0 * f + fm) / (h[d] * h[d] + 1e-30)
++                if curv > 1e-12:
++                    stepn = float(np.clip(-g / curv, -2.0 * span[d], 2.0 * span[d]))
++                    if abs(stepn) > 1e-12 * span[d] and used < budget:
++                        cand = x.copy()
++                        cand[d] = np.clip(cand[d] + stepn, lb[d], ub[d])
++                        used += 1
++                        cf = evaluate_problem(problem, cand)
++                        if cf < f:
++                            x, f = cand, float(cf)
++                            improved_round = True
++            if not improved_round:
++                h = h * 0.5
++                if np.max(h) <= 1.0e-10 * max(1.0, float(np.max(span))):
++                    break
++        return x, f, used
++
+ 
+     def _restart_population(self, problem, pop, fitness, gbest, gbest_f, evals,
+                             search_limit, rng, pop_size):
+@@ -470,12 +573,15 @@ class DEOptimizer:
+             remaining = self.max_evals - evals
+             es_budget = int(min(remaining, 0.6 * polish_budget)) if polish_budget > 0 else 0
+             if es_budget > 0:
+-                new_gbest, new_gbest_f, used = self._es_polish(
+-                    problem, gbest, gbest_f, es_budget, rng)
+-                evals += used
+-                if np.isfinite(new_gbest_f) and new_gbest_f < gbest_f:
+-                    gbest_f = float(new_gbest_f)
+-                    gbest = np.asarray(new_gbest, dtype=float)
++                try:
++                    new_gbest, new_gbest_f, used = self._axis_polish(
++                        problem, gbest, gbest_f, es_budget, rng)
++                    evals += used
++                    if np.isfinite(new_gbest_f) and new_gbest_f < gbest_f:
++                        gbest_f = float(new_gbest_f)
++                        gbest = np.asarray(new_gbest, dtype=float)
++                except Exception:
++                    pass
+         if polish_budget > 0 and evals < self.max_evals:
+             remaining = self.max_evals - evals
+             budget = int(min(remaining, polish_budget))
+@@ -500,14 +606,12 @@ class DEOptimizer:
+         }
+         return gbest.tolist(), self.stats
+ 
+-# --- external optimizer delegation (one-insert wiring recipe) ---
+-# Rebind DEOptimizer to the tuned helper when it is present at this checkout.
+-# The import is guarded so the module always imports: if the helper is missing
+-# the in-file class above stays in force and evaluation never crashes.
++# The in-file DEOptimizer above is the authoritative optimizer: it is the
++# SHADE/L-SHADE variant carrying the per-axis terminal polish. Do NOT rebind
++# the module-level name to an external helper -- doing so would silently shadow
++# that polish and score the stale class instead. This import is kept only for
++# provenance and is guaranteed import-safe (it never touches DEOptimizer).
+ try:
+-    from hada_ext_bbo2 import DEOptimizer as _ExternalDEOptimizer
++    import hada_ext_bbo2 as _external_reference  # noqa: F401
+ except Exception:
+-    _ExternalDEOptimizer = None
+-
+-if _ExternalDEOptimizer is not None:
+-    DEOptimizer = _ExternalDEOptimizer
++    _external_reference = None
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index b56927c..d21b4d1 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -183,6 +183,15 @@ class DiscreteDQNController(ParamController):
+             gap_norm = 0.0
+ 
+         obs = [progress, rel_improve, gbest_f_norm, stall_frac, gap_norm]
++        # Conform to the layer width actually built at construction time. This
++        # can only matter if a caller requests a different obs_dim; padding /
++        # truncating keeps `step` from crashing on a shape mismatch and is a
++        # no-op for the normal obs_dim == 5 controller.
++        base = list(obs)
++        if self.obs_dim < len(base):
++            obs = base[:self.obs_dim]
++        else:
++            obs = base + [0.0] * (self.obs_dim - len(base))
+         net_dtype = self.net.fc1.weight.dtype
+         return torch.tensor(obs, dtype=net_dtype, device=self.device)
+ 

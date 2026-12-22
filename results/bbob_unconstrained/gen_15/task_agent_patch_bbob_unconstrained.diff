@@ -1,0 +1,178 @@
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index bfe68c8..c09a04d 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -79,7 +79,7 @@ class DiscreteDQNController(ParamController):
+                 lr: float = 1e-4, gamma: float = 0.99, target_update_freq: int = 50,
+                 max_grad_norm: float = 1.0, epsilon_start: float = 1.0,
+                 epsilon_end: float = 0.05, epsilon_decay: float = 0.999,
+-                seed: int = None):
++                seed: int = None, n_step: int = 3):
+         self.device = torch.device(device)
+         self.obs_dim = obs_dim
+         self.bins = int(bins)
+@@ -130,6 +130,12 @@ class DiscreteDQNController(ParamController):
+             self.buffer_capacity = buffer_capacity
+             self.replay_buffer = []
+             self.buffer_pos = 0
++            # n-step TD: accumulate a short trajectory window so each stored
++            # transition carries a discounted multi-generation return instead of
++            # a single 1-step reward.  This propagates signal across the lag
++            # between an F/CR action and the SHADE memory reacting to it.
++            self.n_step = int(max(1, n_step))
++            self.pending = []
+ 
+         if model_path and not training:
+             self.load(model_path)
+@@ -216,19 +222,51 @@ class DiscreteDQNController(ParamController):
+             return
+ 
+         next_obs_tensor = self._obs_to_tensor(next_observation)
+-        transition = (
++        self.pending.append((
+             self._last_obs_tensor.clone(),
+             self._last_action_idx,
+-            reward,
++            float(reward),
+             next_obs_tensor.clone(),
+-            done
+-        )
+-
+-        if len(self.replay_buffer) < self.buffer_capacity:
+-            self.replay_buffer.append(transition)
+-        else:
+-            self.replay_buffer[self.buffer_pos] = transition
+-            self.buffer_pos = (self.buffer_pos + 1) % self.buffer_capacity
++            bool(done),
++        ))
++
++        # Emit n-step returns once the window fills (or on terminal / overflow).
++        # Each starting step i gets R_i = sum_{k=0..m-1} gamma^k r_{i+k} and
++        # bootstraps from the window's final next-state only when not terminal.
++        def _emit_upto(count):
++            emitted = 0
++            while emitted < count and self.pending:
++                window = self.pending[:self.n_step]
++                start_obs, start_act = window[0][0], window[0][1]
++                g = 0.0
++                discount = 1.0
++                terminal = False
++                last_next = window[0][3]
++                use = 0
++                for (obs_t, act, r, nxt_t, d) in window:
++                    g += discount * r
++                    discount *= self.gamma
++                    last_next = nxt_t
++                    use += 1
++                    if d:
++                        terminal = True
++                        break
++                nstep_done = terminal
++                transition = (start_obs.clone(), start_act, float(g),
++                              last_next.clone(), nstep_done)
++                if len(self.replay_buffer) < self.buffer_capacity:
++                    self.replay_buffer.append(transition)
++                else:
++                    self.replay_buffer[self.buffer_pos] = transition
++                    self.buffer_pos = (self.buffer_pos + 1) % self.buffer_capacity
++                # Advance start by one step; keep the rest of the window.
++                self.pending.pop(0)
++                emitted += 1
++
++        if done:
++            _emit_upto(len(self.pending))
++        elif len(self.pending) >= self.n_step:
++            _emit_upto(1)
+ 
+         self.step_count += 1
+ 
+@@ -259,7 +297,11 @@ class DiscreteDQNController(ParamController):
+         with torch.no_grad():
+             q_next = self.target_net(next_b)
+             q_next_max = q_next.max(1)[0]
+-            target = rew_b + self.gamma * (1.0 - done_b) * q_next_max
++            # Stored rewards are n-step returns, so the bootstrap from s_{t+m}
++            # must be discounted by gamma**m (m == n_step for non-terminal
++            # transitions), not by a single gamma.
++            boot_gamma = float(self.gamma ** max(1, self.n_step))
++            target = rew_b + boot_gamma * (1.0 - done_b) * q_next_max
+ 
+         loss = F.mse_loss(q_sa, target)
+         self.optimizer.zero_grad()
+@@ -280,6 +322,9 @@ class DiscreteDQNController(ParamController):
+         """Reset the cumulative loss and the sweep return for a new sweep."""
+         self.total_loss = 0.0
+         self.current_sweep_reward = 0.0
++        # Drop any incomplete n-step window so it cannot leak between sweeps.
++        if hasattr(self, 'pending'):
++            self.pending = []
+ 
+     def get_loss_history(self) -> list:
+         """Return the list of recorded losses."""
+diff --git a/metabbo/shade_core.py b/metabbo/shade_core.py
+index 95782d2..36f98e6 100644
+--- a/metabbo/shade_core.py
++++ b/metabbo/shade_core.py
+@@ -282,6 +282,30 @@ class ShadeOptimizer:
+         """Accept-only local polish: (1+1)-ES with 1/5 step control, then a
+         cheap coordinate pattern search.  Never accepts a worse point, so the
+         score can only go up relative to the SHADE phase."""
++        budget = max(0, int(self.max_evals) - int(evals))
++        if budget <= 0:
++            return gbest, float(gbest_f), evals
++
++        # Anisotropic accept-only polish: per-coordinate step sizes + per-coordinate
++        # 1/5 success rule fit the rotated, ill-conditioned f16 basin far better than
++        # the previous single global sigma.  Falls back to the local (1+1)-ES if the
++        # extension module is unavailable so the optimizer stays runnable.
++        try:
++            import sys as _sys
++            if '/hada' not in _sys.path:
++                _sys.path.insert(0, '/hada')
++            from hada_ext_aniso_polish import adaptive_polish
++            best, best_f, used = adaptive_polish(
++                problem, gbest, gbest_f, budget,
++                self.lower_bounds, self.upper_bounds, rng,
++                eval_fn=lambda p, y: self._eval(p, y))
++            evals += int(min(used, budget))
++            if np.isfinite(best_f) and best_f < gbest_f:
++                gbest_f, gbest = float(best_f), np.asarray(best, dtype=float)
++            return gbest, float(gbest_f), evals
++        except Exception:
++            pass
++
+         x = np.asarray(gbest, dtype=float).copy()
+         f = float(gbest_f)
+         sigma = 0.05 * span
+@@ -301,31 +325,6 @@ class ShadeOptimizer:
+                 sigma = np.maximum(sigma, 1e-12 * span)
+                 wins = 0
+                 trials = 0
+-
+-        # Coordinate pattern search with a shrinking step (cheap, derivative-free).
+-        step = 0.02 * span
+-        while evals < self.max_evals:
+-            improved = False
+-            for j in range(self.dim):
+-                if evals >= self.max_evals:
+-                    break
+-                base = x[j]
+-                for sign in (1.0, -1.0):
+-                    if evals >= self.max_evals:
+-                        break
+-                    z = x.copy()
+-                    z[j] = base + sign * step[j]
+-                    z = self._reflect(z)
+-                    zf = self._eval(problem, z)
+-                    evals += 1
+-                    if zf < f:
+-                        x, f = z, float(zf)
+-                        improved = True
+-                        break
+-            if not improved:
+-                step = step * 0.5
+-                if float(np.max(step)) < 1e-10 * float(np.max(span)):
+-                    break
+         return x, f, evals
+ 
+ 

@@ -1,0 +1,248 @@
+diff --git a/findings.md b/findings.md
+index 4d0a06c..ea15172 100644
+--- a/findings.md
++++ b/findings.md
+@@ -41,6 +41,55 @@ Hypotheses for later generations (each is a hypothesis, not a rule):
+   continuous obs (stall, pop_frac) + relative reward should let the DQN matter, but
+   that has NOT been measured yet.
+ 
++## Generation 38 (this turn): the POLISH axis is exhausted; try RESTART TOPOLOGY
++Records read (all recorded, not inferred):
++- progress_info_bbob_unconstrained_validate_agent.txt: best scores [initial 0.86316,
++  g1..g6 0.96463, g7..g9 0.9687, g10..g22 0.97945, **g23..g37 0.98798**, 15 gens tied].
++  Best lineage genids ['initial', 4, 6, 23] -> gen_23 (the SHADE-core / 5-wide obs patch)
++  is the last thing that ever moved the number.
++- gen_35 patch (recorded): replaced shade_core's terminal polish with a FULL-COVARIANCE
++  CMA-ES. gen_37 patch (recorded): added a multi-start basin-hopping polish +
++  defensive controller try/except. Both tie at 0.98798. Gens 11..14 (recorded in the
++  gen_15 note) already re-balanced the polish budget four ways for a tie.
++- gen_37 eval (recorded on the TRAIN split, seeds=[42] only): mean 0.9913, f15 0.9422
++  is the low one; validate predictions.csv (last recorded, gen_23 lineage) f16 0.8066
++  is the only sub-0.96 validate problem.
++Diagnosis (my reasoning):
++- FIVE distinct polish implementations (budget resize x4, (1+1)-ES, pattern search,
++  per-coordinate anisotropic, compact CMA-ES, multi-start basin hop) all land on the
++  same 0.98798. That is strong evidence the polish operator is NOT the binding
++  constraint; whatever f16 is doing, spending the leftover 2-5% tail on it is not
++  enough to matter. Continuing to mutate the polish is the gen_14 failure mode at a
++  higher level of effort: lots of numeric change, zero score change.
++- The one mechanism that has never been tried is RESTART TOPOLOGY. The current core
++  runs ONE L-SHADE trajectory and its stagnation restart only re-seeds part of the
++  same population around the incumbent, so it can never re-enter the global regime
++  with a fresh memory / fresh LPSR schedule. BIPOP-style portfolio restarts do exactly
++  that and are the standard remedy on rugged multilocal problems.
++Action this turn:
++- Created `/hada/hada_ext_bipop.py`: `BIPOPOptimizer` (subclasses the reference
++  L-SHADE, overrides `optimize`) running a portfolio of 2-5 INDEPENDENT L-SHADE runs
++  with an alternating large/small population mix, front-loaded budgets, per-run seeds,
++  and keep-the-best. Preserves the historical constructor signature and the
++  `gbest_f` / `initial_gbest_f` stats contract (`initial_gbest_f` from the FIRST run,
++  never inflated). Falls back to the reference optimizer if every run raises.
++- Edited `/hada/task_agent.py`: explained this as the third helper and stated plainly
++  that another polish variant will tie (gens 23..37 evidence), so the preferred move
++  is to wire the portfolio.
++Hypotheses (hypotheses, not rules):
++- H12: at equal total evals, a small portfolio of independent L-SHADE runs beats one
++  long L-SHADE run with partial restarts on f16, because division of labour between
++  large-pop exploration and small-pop convergence recovers diversity that a single
++  LPSR schedule cannot. Unmeasured -- no recorded generation has ever changed restart
++  topology.
++- H13: since five polish implementations tie, any future gain must come from a change
++  in the GLOBAL phase of the search (restart topology, population schedule, F/CR
++  distribution), not from the terminal 2-5% tail.
++- H14: the graded split (validate) is saturated on f3/f4/f6/f7/f9; the train split
++  reported by gen_37 includes f15 (0.94) which the validate split does not, so a
++  mechanism that helps f15 on train need not show up on the tracked validate number --
++  do not over-read train-split reports.
++
+ ## Generation 15 (this turn): the polish *geometry* is the untested axis
+ Records read (all recorded, not inferred):
+ - progress_info_bbob_unconstrained_validate_agent.txt: best scores
+diff --git a/task_agent.py b/task_agent.py
+index 3d86a1c..832d8dd 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -68,6 +68,26 @@ imported ones are used. Read the reference file first; then improve ONE thing
+ in it or in `meta_learning.py` (see below). Do NOT simply copy the whole file
+ into `metabbo/` by hand.
+ 
++A THIRD helper opens the one search-layer axis the recorded patches have NOT
++moved: RESTART TOPOLOGY. Recorded progress (progress_info_*.txt) shows validate
++best scores of 0.98798 for gens 23..37 (15 generations tied), and every recorded
++patch in that range changed only the TERMINAL POLISH (bigger tail, staged hybrid,
++(1+1)-ES, pattern search, per-coordinate adaptive polish, full-covariance
++CMA-ES). So the polish axis is saturated: another polish variant will tie again.
++`/hada/hada_ext_bipop.py` has `BIPOPOptimizer` -- a portfolio that runs SEVERAL
++independent L-SHADE trajectories with ALTERNATING (large/small) populations,
++each with its own initial population, F/CR memory and LPSR, and keeps the best
++point. The single trajectory's partial stagnation-restart can never revisit the
++global regime; a portfolio does. Drop-in:
++    import sys; sys.path.insert(0, '/hada')
++    from hada_ext_bipop import BIPOPOptimizer, evaluate_problem  # noqa: F401
++    DEOptimizer = BIPOPOptimizer
++It keeps the historical constructor signature and still returns stats with
++`gbest_f` and `initial_gbest_f` (from the first run's initial population), so
++the RI scorer is unchanged. Prefer wiring THIS workspace over inventing another
++polish; if you do modify it, change the schedule/pop mix (n_runs, fracs) -- a
++number the loop reads -- not a docstring.
++
+ A second helper covers the local endgame:
+ `/hada/hada_ext_adaptive_polish.py` has `adaptive_polish(problem, x, fx, budget,
+ lower_bounds, upper_bounds, rng)` — an accept-only polish with PER-COORDINATE
+@@ -110,7 +130,7 @@ Rules:
+ 9. Before you answer, run a mental diff: does your edit change a value the loop actually reads (F/CR centre, p_best, LPSR target, restart trigger, step size, reward, obs feature)? If not, redo it -- a blank-line/comment-only patch scores the same as the parent and wastes the generation (gens 12..14 did exactly this).
+ 
+ 10. Concrete learning-layer levers that have NOT yet been measured (pick ONE):
+-   (a) wide the action space so the policy also sets `p_best` and
++   (a) widen the action space so the policy also sets `p_best` and
+    `stall_limit`, not only F/CR; (b) feed a normalized `rel_improve` per
+    generation window instead of cumulative progress; (c) use n-step / returns
+    instead of 1-step TD. Any of these changes numbers the loop reads, unlike a
+diff --git a/hada_ext_bipop.py b/hada_ext_bipop.py
+new file mode 100644
+index 0000000..4fbfac3
+--- /dev/null
++++ b/hada_ext_bipop.py
+@@ -0,0 +1,142 @@
++"""BIPOP-style PORTFOLIO of independent L-SHADE runs (targets f16).
++
++The untested axis is RESTART TOPOLOGY. The current core runs ONE SHADE
++trajectory whose stagnation restart only re-seeds part of the population
++around the incumbent, so a stuck trajectory never revisits the global search
++regime. BIPOP spends the budget on SEVERAL independent L-SHADE runs (large
++and small populations alternating), each with its own fresh population, F/CR
++memory and LPSR, and keeps the best point only.
++
++Drop-in usage:
++    import sys; sys.path.insert(0, '/hada')
++    from hada_ext_bipop import BIPOPOptimizer, evaluate_problem
++    DEOptimizer = BIPOPOptimizer
++
++Stats keep `gbest_f` and `initial_gbest_f`; the latter comes from the FIRST
++run's initial population and is never inflated.
++"""
++
++import sys
++
++if '/hada' not in sys.path:
++    sys.path.insert(0, '/hada')
++
++import numpy as np
++
++from hada_ext_de_reference import DEOptimizer as _RefDE, evaluate_problem  # noqa: F401
++
++
++def _as_vec(value, dim, default):
++    if value is None:
++        return np.full(dim, float(default))
++    v = np.asarray(value, dtype=float)
++    if v.ndim == 0:
++        return np.full(dim, float(v))
++    v = v.ravel()
++    if v.size < dim:
++        pad = v[-1] if v.size else float(default)
++        v = np.concatenate([v, np.full(dim - v.size, pad)])
++    return np.array(v[:dim], dtype=float)
++
++
++def _spawn(dim, lb, ub, budget, pop, params, controller):
++    pop = int(max(4, pop))
++    for kwargs in ({'pop_size': pop}, {'swarm_size': pop}, {}):
++        try:
++            return _RefDE(dim, lb, ub, int(budget), params=dict(params),
++                          controller=controller, **kwargs)
++        except TypeError:
++            continue
++    raise RuntimeError('could not construct a reference L-SHADE run')
++
++
++def _call_optimize(opt, problem, train, seed):
++    try:
++        return opt.optimize(problem, train=train, seed=seed)
++    except TypeError:
++        return opt.optimize(problem)
++
++
++def _run_schedule(dim, budget, n_runs):
++    """Alternate a large pop with increasingly small ones (BIPOP)."""
++    big = int(max(5.0 * dim, 40))
++    small = int(max(2.0 * dim, 12))
++    tiny = int(max(1.0 * dim, 8))
++    pops = [big, small, big // 2, tiny, small // 2][:max(2, n_runs)]
++    fracs = [0.40, 0.22, 0.16, 0.12, 0.10][:len(pops)]
++    s = float(sum(fracs))
++    fracs = [f / s for f in fracs]
++    chunks = [int(max(dim + 1, round(f * budget))) for f in fracs]
++    remainder = int(budget) - int(sum(chunks))
++    chunks[0] = max(dim + 1, chunks[0] + remainder)
++    return pops, chunks
++
++
++class BIPOPOptimizer(_RefDE):
++    """Portfolio of independent L-SHADE runs; keeps the best point only."""
++
++    def __init__(self, dim, lower_bounds, upper_bounds, max_evals,
++                 params=None, controller=None, swarm_size=None,
++                 n_runs=4, pop_size=None):
++        super().__init__(dim, lower_bounds, upper_bounds, max_evals,
++                         params=params, controller=controller,
++                         pop_size=(pop_size if pop_size is not None else swarm_size))
++        self.n_runs = int(max(2, n_runs))
++
++    def optimize(self, problem, x0=None, train=True, seed=None):
++        dim = int(self.dim)
++        lb = _as_vec(self.lower_bounds, dim, -5.0)
++        ub = _as_vec(self.upper_bounds, dim, 5.0)
++        total = int(max(dim + 1, self.max_evals))
++        seed0 = 0 if seed is None else int(seed)
++
++        pops, chunks = _run_schedule(dim, total, self.n_runs)
++        params = dict(getattr(self, 'params', {}) or {})
++
++        best_x = None
++        best_f = np.inf
++        initial_gbest_f = None
++        initial_stats = {}
++        used = 0
++        runs_done = 0
++        for k, (pop, chunk) in enumerate(zip(pops, chunks)):
++            run_seed = int(seed0 + 104729 * (k + 1))
++            try:
++                opt = _spawn(dim, lb, ub, chunk, pop, params, self.controller)
++                _, st = _call_optimize(opt, problem, train, run_seed)
++            except Exception:
++                break
++            runs_done += 1
++            used += int(st.get('evals', chunk))
++            if initial_gbest_f is None:
++                initial_gbest_f = float(st.get('initial_gbest_f', np.inf))
++                initial_stats = st
++            fk = float(st.get('gbest_f', np.inf))
++            xk = st.get('gbest', None)
++            if np.isfinite(fk) and fk < best_f and xk is not None:
++                best_f = float(fk)
++                best_x = np.asarray(xk, dtype=float).copy()
++
++        if best_x is None:
++            return super().optimize(problem, x0=x0, train=train, seed=seed)
++
++        if initial_gbest_f is None:
++            initial_gbest_f = np.inf
++
++        stats = {
++            'gbest': best_x.tolist(),
++            'gbest_f': float(best_f),
++            'evals': int(min(total, max(used, dim + 1))),
++            'iterations': int(runs_done),
++            'restarts': int(max(0, runs_done - 1)),
++            'initial_gbest_f': float(initial_gbest_f),
++            'portfolio_runs': int(runs_done),
++            'portfolio_pops': list(int(p) for p in pops[:runs_done]),
++            'initial_population_positions': initial_stats.get(
++                'initial_population_positions', []),
++            'initial_population_fitness': initial_stats.get(
++                'initial_population_fitness', []),
++            'initial_population_best': float(initial_stats.get(
++                'initial_population_best', initial_gbest_f)),
++        }
++        return best_x.tolist(), stats

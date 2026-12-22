@@ -1,0 +1,126 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index ecc3f72..999e53e 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -227,12 +227,39 @@ class DEOptimizer:
+         # (Weierstrass, dim 20) is the only material validate loss, so the
+         # terminal local phase is given a much larger share than the thin 2-4%
+         # tail that was enough for the easy problems.
+-        polish_budget = int(min(max(2 * self.dim, 0.20 * self.max_evals),
+-                                0.22 * self.max_evals))
++        # --- N7: descent-conditioned endgame -------------------------------------
++        # A fixed terminal share is simultaneously too large for a smooth
++        # quadratic basin that is still descending (f3/f4 each lost ~0.015 with
++        # the fixed ~20% N1 tail) and too small for a rugged rotated Weierstrass
++        # basin (f16 gained ~0.10 from the same tail).  So the DE is first run
++        # to `soft_limit`, which reserves the LARGE tail.  If the DE is still
++        # descending at that point it is resumed up to `hard_limit`, which
++        # reserves only the SMALL tail, and the terminal polish receives just
++        # that; if the DE has stalled the loop stops there and the polish
++        # receives the full large tail.  The endgame size therefore follows
++        # descent activity instead of being a constant.
++        polish_lo_budget = int(min(max(2 * self.dim, 0.08 * self.max_evals),
++                                   0.08 * self.max_evals))
++        polish_hi_budget = int(min(max(2 * self.dim, 0.22 * self.max_evals),
++                                   0.22 * self.max_evals))
++        polish_lo_budget = max(1, min(polish_lo_budget, self.max_evals))
++        polish_hi_budget = max(polish_lo_budget,
++                               min(polish_hi_budget, self.max_evals))
++        hard_limit = max(pop_size, self.max_evals - polish_lo_budget)
++        soft_limit = max(hard_limit, self.max_evals - polish_hi_budget)
++        # Hard budget cap: the DE share must never exceed max_evals, so the
++        # single `evals` counter can never overshoot.
++        hard_limit = int(min(hard_limit, self.max_evals))
++        soft_limit = int(min(soft_limit, self.max_evals))
++        # `stall <= descent_stall` at the soft limit means the incumbent moved
++        # within the last few generations, i.e. the DE is still descending.
++        descent_stall = 3
+         # The local chunks are carved out of the DE share: the DE loop stops at
+-        # search_limit, and each local phase is additionally hard-capped by the
+-        # evals remaining, so the total can never exceed max_evals.
+-        search_limit = max(pop_size, self.max_evals - polish_budget)
++        # the *current* search limit, and each local phase is additionally
++        # hard-capped by the evals remaining, so the total can never exceed
++        # max_evals.
++        search_limit = soft_limit
++        polish_budget = polish_hi_budget
+         trigger_gap = max(1, search_limit // (n_local + 1))
+         triggers = [int(trigger_gap * (k + 1)) for k in range(n_local)]
+         next_trigger_idx = 0
+@@ -282,6 +309,14 @@ class DEOptimizer:
+ 
+         while not done and evals < search_limit:
+             iteration += 1
++
++            # N7: if a memetic phase consumed the soft limit while the
++            # incumbent was still descending, extend the DE into the small
++            # tail instead of handing the whole large tail to the polish.
++            if search_limit < hard_limit and stall <= descent_stall:
++                search_limit = hard_limit
++                polish_budget = polish_lo_budget
++
+             params = dict(self.params)
+             pop_frac = float(pop_size) / max(1.0, float(pop_init))
+             if self.controller is not None:
+@@ -364,8 +399,14 @@ class DEOptimizer:
+             # Evaluate trial vectors
+             for i in range(pop_size):
+                 if evals >= search_limit:
+-                    done = True
+-                    break
++                    # N7: at the soft limit, if the DE is still descending keep
++                    # going into the small tail; otherwise stop for the big tail.
++                    if search_limit < hard_limit and stall <= descent_stall:
++                        search_limit = hard_limit
++                        polish_budget = polish_lo_budget
++                    if evals >= search_limit:
++                        done = True
++                        break
+                 trial_f = evaluate_problem(problem, new_pop[i])
+                 evals += 1
+                 
+@@ -419,8 +460,22 @@ class DEOptimizer:
+             else:
+                 stall += 1
+ 
+-            # Compute reward: 1 if improved, 0 otherwise
+-            improved = 1.0 if gbest_f < prev_gbest_f else 0.0
++            # --- M1: bounded partial-credit reward ------------------------------
++            # A binary 1/0 reward is almost always 0 on a saturated multimodal
++            # basin, so the DQN gets no gradient exactly where it is needed.
++            # Give proportional credit for the fractional reduction of the
++            # incumbent, with a small constant floor whenever it did improve.
++            # Kept a plain float in [0, 1] so store_reward and
++            # current_sweep_reward keep their meaning.
++            if gbest_f < prev_gbest_f:
++                denom = abs(float(prev_gbest_f)) + 1e-12
++                reward = (float(prev_gbest_f) - float(gbest_f)) / denom
++                if not np.isfinite(reward):
++                    reward = 0.0
++                reward = float(min(1.0, max(0.01, reward)))
++            else:
++                reward = 0.0
++            improved = reward
+             
+             # Store transition in controller's replay buffer (only during training)
+             if self.controller is not None and train:
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index e43b734..645c496 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -213,9 +213,12 @@ class DiscreteDQNController(ParamController):
+     def store_reward(self, reward: float, next_observation: Dict[str, Any], done: bool):
+         """Store a complete transition (obs, action, reward, next_obs, done) in the replay buffer.
+         
+-        Binary reward function:
+-            R_t = 1 if f_t < f_{t-1} (improved)
+-            R_t = 0 otherwise
++        Reward is a bounded partial-credit signal (M1), produced by the
++        search layer as clip((f_prev - f_new) / (|f_prev| + 1e-12), 0.01, 1.0)
++        when the incumbent improved and 0.0 otherwise.  It stays a plain float
++        in [0, 1], so `current_sweep_reward` remains interpretable, and a
++        saturated basin still yields gradient where the binary 1/0 reward gave
++        none.
+         """
+         # Always track the current sweep return (for both train and test)
+         self.current_sweep_reward += reward

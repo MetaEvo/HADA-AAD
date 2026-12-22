@@ -1,0 +1,44 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 14a7e68..fe6a5c1 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -288,7 +288,21 @@ class DEOptimizer:
+         mem_pos = 0
+         archive = []
+         archive_max = int(pop_init)
+-        p_best_frac = float(self.params.get('p_best', 0.1))
++        # N3: adaptive p_best schedule. SHADE's current-to-pbest/1 takes its
++        # guide from the top p_best% of the population. A single fixed 0.1
++        # forces the SAME exploitation width on every problem and every phase
++        # of the run. Start wide so several basin candidates stay in play
++        # (a wrong funnel is then not locked in), narrow late so the difference
++        # vectors concentrate on the incumbent, which is what the remaining
++        # rotated f3/f4 endgame needs. `p_best` is still honoured as a floor
++        # default for the narrow end.
++        p_best_start = float(self.params.get('p_best_start', 0.2))
++        p_best_end = float(self.params.get('p_best_end', 0.05))
++        p_best_base = float(self.params.get('p_best', 0.1))
++        p_best_start = float(min(1.0, max(p_best_start, 1e-3)))
++        p_best_end = float(min(p_best_start, max(p_best_end, 1.0 / max(1, pop_init))))
++        p_best_base = float(min(p_best_start, max(p_best_end, p_best_base)))
++        p_best_frac = float(p_best_base)
+ 
+         # Stagnation window (in generations without a gbest improvement).
+         stall = 0
+@@ -316,6 +330,16 @@ class DEOptimizer:
+             F_base = float(np.clip(params.get('F', self.F), 0.05, 1.2))
+             CR_base = float(np.clip(params.get('CR', self.CR), 0.0, 1.0))
+ 
++            # N3: decay the current-to-pbest/1 ranking width over the run.
++            # frac_p is the fraction of the DE share already spent; the
++            # fraction of that already consumed drives p_best from
++            # p_best_start (wide, keeps several basins alive) to p_best_end
++            # (narrow, concentrates the difference vectors on the incumbent).
++            frac_p = min(1.0, max(0.0, float(evals) / max(1.0, float(search_limit)))
++                         if search_limit > 0 else 0.0)
++            p_best_frac = float(p_best_start + (p_best_end - p_best_start) * frac_p)
++            p_best_frac = float(max(1.0 / max(1, pop_size),
++                                    min(1.0, p_best_frac)))
+             # current-to-pbest/1 ranking set (top p% of the population).
+             p_n = max(2, int(np.ceil(p_best_frac * pop_size)))
+             p_n = max(1, min(int(pop_size), p_n))

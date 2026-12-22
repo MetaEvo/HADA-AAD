@@ -1,0 +1,166 @@
+diff --git a/findings.md b/findings.md
+index ea5ea06..a435453 100644
+--- a/findings.md
++++ b/findings.md
+@@ -50,3 +50,39 @@ Append a short section per generation: what was tried, what worked, what failed,
+ - Hypothesis to test: with a real importable reference present, the task agent
+   will stop wasting runs re-typing SHADE and instead improve one mechanism, so
+   val score should move above 0.979 toward the multimodal set. UNMEASURED.
++
++## Generation 3 (reading gen_13..gen_27 recorded results)
++- RECORDED, this is the important correction to gen_2's note: the lineage's best
++  single-split train score is gen_27 = 0.9948 (train split, 8 problems f1/f2/f5/
++  f8/f10/f11/f12/f15). gen_23 = 0.9925. Those are TRAIN-split numbers, not
++  validate. The saved `/hada/outputs/bbob_unconstrained_eval_validate/report.json`
++  is the validate split and it is only 0.93818 mean over 6 problems, with
++  5-seed means [0.9382, 0.9600, 0.9535, 0.9711, 0.8683] (std 0.0365, seed 46 is
++  the bad outlier). So the ~0.979 quoted in gen_2 is a lineage/validate aggregate
++  from an earlier snapshot; the currently-checked-out validate number is ~0.938.
++  Either way the val bottleneck is the multimodal set.
++- RECORDED per-problem validate (that predictions.csv): f3=0.9747, f4=0.9674,
++  f6=0.9999, f7=0.9894, f9=0.9997, f16=0.6980. So the entire validate headroom is
++  f16 (Weierstrass, 0.70) with f3/f4 (Rastrigin / ...) second at ~0.97. f6 and f9
++  are already solved. This CONFIRMS gen_1's guess and sharpens it to f16 first.
++- gen_23 diff: task agent imported a hand-written `shade_core` from inside `metabbo/`
++  and subclassed it, bumped obs_dim 3->5 and added stall_frac/pop_frac + tolerant
++  load. That scored 0.9925 train / and validate per the same family. gen_27 diff:
++  a small, surgical adaptive-p_best schedule (0.2 -> 0.05 over the run) applied to
++  an already-strong module; scored 0.9948 train, the best train number seen.
++  Observation (reasoning): small surgical edits to a strong module score better
++  than re-deriving whole cores, which supports the gen_2 instruction to delegate.
++- Action taken this generation: created `/hada/hada_ext_polish.py` with
++  `multi_scale_polish(...)`, an accept-only three-phase local search (wide basin
++  hop -> (1+1)-ES -> coordinate pattern search with step halving) rewritten as a
++  short str_replace-ish insertion so the task agent can just call it. Reason: the
++  f16 residual is a high-frequency ripple; one adaptive sigma either stalls on a
++  ripple or leaves the basin, whereas three sequential scales cover both, and
++  accept-only guarantees it cannot reduce any RI score. Added prompt guidance (a2)
++  telling the task agent to swap the single-sigma polish loop for this helper.
++- Hypothesis to test next: swapping the polish for multi_scale_polish lifts f16
++  above 0.75 and, because RI is linear in f, also nudges f3/f4; validate mean
++  should move from ~0.938 toward ~0.96+. UNMEASURED. Also worth testing later:
++  seed 46 is a clear validate outlier, so a variance-reduction idea (e.g. restarts
++  driven by a low-discrepancy start rather than one rng draw) may be worth more
++  than more polish.
+diff --git a/task_agent.py b/task_agent.py
+index aa18246..ed90394 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -85,6 +85,13 @@ Weierstrass). Two complementary directions, do both over successive runs:
+ (e.g. restarts that keep a diverse elite, adaptive sigma in the polish, a second
+ mutation operator, or a small multi-start wrapper) WITHOUT touching the checked
+ stats keys or the evaluation counting.
++  (a2) MULTI-SCALE POLISH — a ready helper exists at `/hada/hada_ext_polish.py`:
++`multi_scale_polish(problem, evaluate, x, f, budget, rng, lb, ub)` runs an
++accept-only wide-basin-hop + (1+1)-ES + coordinate pattern search and returns
++`(x, f, evals_used)`. Because it is accept-only it CANNOT lower the score; it only
++spends remaining evaluations better than one fixed sigma. In the reference, replace
++the single-sigma loop inside `_terminal_polish` with a call to it, giving it
++`budget = max_evals - evals`. Read the file first and match its signature exactly.
+   (b) LEARNING layer (`meta_learning.py`): reward shaping on relative improvement,
+ a richer observation vector, and a tolerant `load()` that skips shape-mismatched
+ checkpoint keys. Keep `obs_dim` consistent with the features fed to the net. The
+diff --git a/hada_ext_polish.py b/hada_ext_polish.py
+new file mode 100644
+index 0000000..45f3813
+--- /dev/null
++++ b/hada_ext_polish.py
+@@ -0,0 +1,98 @@
++import numpy as np
++
++
++def _reflect(x, lb, ub):
++    y = np.asarray(x, dtype=float).copy()
++    for j in range(y.size):
++        while y[j] < lb[j] or y[j] > ub[j]:
++            if y[j] < lb[j]:
++                y[j] = lb[j] + (lb[j] - y[j])
++            if y[j] > ub[j]:
++                y[j] = ub[j] - (y[j] - ub[j])
++            if y[j] < lb[j] or y[j] > ub[j]:
++                y[j] = 0.5 * (lb[j] + ub[j])
++    return y
++
++
++def multi_scale_polish(problem, evaluate, x, f, budget, rng, lb, ub):
++    """Accept-only, multi-scale local search on the incumbent.
++
++    Hypothesis (unmeasured): the recorded residual sits in f16 (Weierstrass) and
++    f3 (Rastrigin), both high-frequency rippled bowls. A single adaptive sigma
++    polish picks ONE scale and either stalls on the ripple (too small) or jumps
++    out of the best basin (too large). Running wide basin hopping, then an
++    (1+1)-ES, then a coordinate pattern search spends the same budget on both
++    jobs. Every step is accept-only, so the returned f can never be worse.
++
++    Returns (x, f, evals_used).
++    """
++    lbv = np.asarray(lb, dtype=float)
++    ubv = np.asarray(ub, dtype=float)
++    span = np.maximum(ubv - lbv, 1e-12)
++    xs = np.asarray(x, dtype=float).copy()
++    fs = float(f)
++    used = 0
++    n = xs.size
++    if budget <= 0:
++        return xs, fs, used
++
++    # ---- phase 1: wide basin hopping ---------------------------------
++    p1 = max(0, int(0.30 * budget))
++    sig = 0.12 * span
++    calm = 0
++    while used < p1:
++        y = _reflect(xs + sig * rng.standard_normal(n), lbv, ubv)
++        yf = float(evaluate(problem, y))
++        used += 1
++        calm += 1
++        if yf < fs:
++            xs, fs = y, yf
++            calm = 0
++        if calm >= 3 * n:
++            sig = np.maximum(0.02 * span, sig * 0.6)
++            calm = 0
++
++    # ---- phase 2: (1+1)-ES with success-rate sigma control -----------
++    p2 = max(0, int(0.40 * budget))
++    sig = 0.05 * span
++    wins = 0
++    trials = 0
++    while used < p1 + p2:
++        y = _reflect(xs + sig * rng.standard_normal(n), lbv, ubv)
++        yf = float(evaluate(problem, y))
++        used += 1
++        trials += 1
++        if yf < fs:
++            xs, fs = y, yf
++            wins += 1
++        if trials >= 2 * n:
++            rate = wins / float(trials)
++            sig = sig * (1.5 if rate > 0.2 else 0.7)
++            sig = np.maximum(1e-13 * span, np.minimum(0.2 * span, sig))
++            wins = 0
++            trials = 0
++
++    # ---- phase 3: coordinate pattern search, halving the step ---------
++    step = 0.01 * span
++    while used < budget and float(np.max(step)) > 1e-12 * float(np.max(span)):
++        improved = False
++        for j in range(n):
++            if used >= budget:
++                break
++            base = xs[j]
++            for sign in (1.0, -1.0):
++                if used >= budget:
++                    break
++                z = xs.copy()
++                z[j] = base + sign * step[j]
++                z = _reflect(z, lbv, ubv)
++                zf = float(evaluate(problem, z))
++                used += 1
++                if zf < fs:
++                    xs, fs = z, zf
++                    improved = True
++                    break
++        if not improved:
++            step = step * 0.5
++    return xs, fs, used
++

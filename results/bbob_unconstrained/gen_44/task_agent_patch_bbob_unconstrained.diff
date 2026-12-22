@@ -1,0 +1,306 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 04d70a7..c78e909 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -87,13 +87,18 @@ class DEOptimizer:
+                  floor_frac=1e-13):
+         """Accept-only (1+1)-ES polish of a single incumbent (numpy only).
+ 
+-        A random, normalized direction is probed with a step proportional to
+-        the box span; success grows the step (capped at the start size) and
+-        failure halves it. This both descends a slope and refines a local
+-        minimum down to 1e-13 of the box span, instead of the 1e-6 floor at
+-        which the old coordinate pattern search stopped - that floor is why
+-        the highly multimodal Weierstrass problem plateaus well above its
+-        optimum. Accept-only: the returned incumbent can never get worse.
++        Every direction keeps its OWN adaptive step and EVERY direction is
++        probed once per round, so one round costs at most 2*dim evaluations
++        and depth grows like O(dim * log(range/precision)).  The old scalar
++        random-direction ES halved its single sigma once per 2*dim winless
++        trials in a 20-D box, so it stalled near 1e-5 of the box span and
++        never reached the advertised 1e-13 floor - that stall is why the
++        highly multimodal Weierstrass problem plateaued well above its
++        optimum.  Odd rounds probe the coordinate axes (this pins the lattice
++        cell of separable multimodal problems such as Rastrigin and
++        Bueche-Rastrigin); even rounds probe a fresh random orthonormal basis,
++        which descends rotated / non-separable valleys that axis probes cannot
++        follow. Accept-only: the returned incumbent can never get worse.
+         """
+         lb = self.lower_bounds
+         ub = self.upper_bounds
+@@ -103,24 +108,67 @@ class DEOptimizer:
+         f = float(f0)
+         if budget <= 0 or not np.isfinite(f):
+             return x, f, 1
+-        scalar = float(start_frac)
+-        floor = float(floor_frac) * ref
++        cap = float(start_frac) * span
++        floor = float(floor_frac) * span
++        h = np.maximum(cap.copy(), floor.copy())
+         used = 1
+-        while used < budget and scalar * ref > floor:
+-            d = rng.randn(self.dim)
+-            nrm = float(np.linalg.norm(d))
+-            if nrm < 1e-12:
+-                d = np.ones(self.dim)
+-                nrm = float(np.sqrt(self.dim))
+-            trial = np.clip(x + (scalar * span) * (d / nrm), lb, ub)
+-            trial_f = evaluate_problem(problem, trial)
+-            used += 1
+-            if np.isfinite(trial_f) and trial_f < f:
+-                x = trial
+-                f = float(trial_f)
+-                scalar = min(float(start_frac), scalar * 1.25)
++        round_idx = 0
++        eye = np.eye(self.dim)
++        while used < budget and np.any(h > floor):
++            round_idx += 1
++            if round_idx % 2 == 0:
++                q, r = np.linalg.qr(rng.randn(self.dim, self.dim))
++                sgn = np.where(np.diag(r) < 0.0, -1.0, 1.0)
++                dirs = np.ascontiguousarray((q * sgn[None, :]).T)
+             else:
+-                scalar = scalar * 0.5
++                dirs = eye
++            any_move = False
++            for j in range(self.dim):
++                if used >= budget:
++                    break
++                if h[j] <= floor[j] or not np.isfinite(h[j]):
++                    continue
++                row = dirs[j]
++                moved = False
++                for s in (1.0, -1.0):
++                    if used >= budget:
++                        break
++                    trial = np.clip(x + s * h[j] * row, lb, ub)
++                    trial_f = evaluate_problem(problem, trial)
++                    used += 1
++                    if np.isfinite(trial_f) and (f - float(trial_f)) > (
++                            1e-15 * (1.0 + abs(f))):
++                        x = trial
++                        f = float(trial_f)
++                        moved = True
++                        any_move = True
++                        break
++                if moved:
++                    h[j] = min(cap[j], h[j] * 1.5)
++                else:
++                    h[j] = 0.5 * h[j]
++
++            # In-basin re-seed for rugose (Weierstrass-like) landscapes: on a
++            # lattice of ripples every single-axis probe can fail even though a
++            # nearby lattice cell is lower, because the gradient is ~0 between
++            # cells.  When a whole round fails, jump a fraction of the current
++            # stride to a neighbouring cell and keep the better point; the
++            # stride is NOT reset, so failed directions still shrink.
++            if not any_move and used < budget and round_idx >= 1:
++                for _ in range(2):
++                    if used >= budget:
++                        break
++                    scale = 0.5 * float(np.mean(np.minimum(h, cap)))
++                    if not np.isfinite(scale) or scale <= 0.0:
++                        break
++                    trial = np.clip(x + rng.randn(self.dim) * scale, lb, ub)
++                    trial_f = evaluate_problem(problem, trial)
++                    used += 1
++                    if np.isfinite(trial_f) and (f - float(trial_f)) > (
++                            1e-15 * (1.0 + abs(f))):
++                        x = trial
++                        f = float(trial_f)
++                        break
+         return x, f, used
+ 
+     def _explore_basins(self, problem, gbest, gbest_f, evals, limit, rng,
+@@ -139,6 +187,9 @@ class DEOptimizer:
+         lb = self.lower_bounds
+         ub = self.upper_bounds
+         span = self._box_span()
++        ref_scale = float(np.mean(span)) if span.size else 1.0
++        if not np.isfinite(ref_scale) or ref_scale <= 0.0:
++            ref_scale = 1.0
+         best_x = np.asarray(gbest, dtype=float).copy()
+         best_f = float(gbest_f)
+         start_f = float(gbest_f)
+@@ -147,7 +198,18 @@ class DEOptimizer:
+         for r in order:
+             if evals >= limit:
+                 break
+-            cand = np.clip(best_x + rng.randn(self.dim) * r * span, lb, ub)
++            d = rng.randn(self.dim)
++            nrm = float(np.linalg.norm(d))
++            if nrm < 1e-12:
++                d = np.ones(self.dim)
++                nrm = float(np.sqrt(self.dim))
++            # Displace by an ACTUAL radius r*span_mean, not a per-coordinate
++            # standard deviation: in dim=20 a per-coordinate scale of r*span
++            # moves ~sqrt(20)=4.5*r spans, which turns the r=0.6 rung into a
++            # random restart (the population restart already does that) instead
++            # of a hop into a neighbouring basin.
++            step = float(r) * ref_scale * (d / nrm)
++            cand = np.clip(best_x + step, lb, ub)
+             cand_f = evaluate_problem(problem, cand)
+             evals += 1
+             px, pf, used = self._fine_es(problem, cand, cand_f, polish_evals, rng)
+@@ -216,13 +278,18 @@ class DEOptimizer:
+ 
+         pop_size = int(self.pop_size)
+         # Slice of the evaluation budget reserved for a final local polish.
+-        polish_budget = int(min(max(2 * self.dim, 0.05 * self.max_evals),
+-                                0.12 * self.max_evals))
++        # The per-direction polish below reaches the 1e-13 span floor only when
++        # it gets enough ROUNDS (a round is ~2*dim evals), so the reservation is
++        # 25% of max_evals: the DE core still keeps >= 70% to find the basin, and
++        # the old 5-12% slice (~400 evals = ~10 rounds = ~5 halvings in dim=20)
++        # is what starved the old scalar-sigma polish at ~1e-5 span.
++        polish_budget = int(min(max(2 * self.dim, 0.25 * self.max_evals),
++                                0.30 * self.max_evals))
+         search_limit = max(pop_size, self.max_evals - polish_budget)
+         # Radius ladder for polish-then-compare basin exploration (fractions
+         # of the box span): a hop never accepts a merely-better raw landing, it
+         # compares the *polished* depth of each landing with the incumbent.
+-        radii_ladder = [0.60, 0.40, 0.25, 0.15, 0.10, 0.06, 0.04]
++        radii_ladder = [0.25, 0.18, 0.13, 0.09, 0.06, 0.04]
+         stall = 0
+         
+         effective_seed = seed if seed is not None else SEED
+@@ -359,7 +426,11 @@ class DEOptimizer:
+                 # the rim of a deeper basin; polishing each landing first and
+                 # comparing polished depths can, and every stage is accept-only.
+                 radii = radii_ladder
+-                polish_evals = max(4 * self.dim, 12)
++                # A per-direction polish costs ~2*dim evals per round, so the
++                # landing must be given enough rounds (>=4) for its polished
++                # depth to rank the basins it lands in; the old 4*dim budget
++                # gave less than one round.
++                polish_evals = max(8 * self.dim, 40)
+                 explore_limit = min(search_limit,
+                                     evals + len(radii) * (polish_evals + 1))
+                 new_gbest, new_gbest_f, evals, found = self._explore_basins(
+@@ -386,9 +457,11 @@ class DEOptimizer:
+         # polish-then-compare basin ladder with whatever budget remains.
+         if evals < self.max_evals:
+             remaining = self.max_evals - evals
+-            # Reserve roughly 40% of the leftover budget for the basin ladder.
+-            fine_budget = int(min(0.6 * remaining,
+-                                   max(20 * self.dim, 0.5 * polish_budget)))
++            # The terminal per-direction polish deepens the incumbent, so it is
++            # the main consumer; the basin ladder keeps enough for each landing
++            # to be polished well enough to be ranked by depth.
++            fine_budget = int(min(0.7 * remaining,
++                                   max(20 * self.dim, 0.75 * polish_budget)))
+             if fine_budget > 0:
+                 new_gbest, new_gbest_f, used = self._fine_es(
+                     problem, gbest, gbest_f, fine_budget, rng)
+@@ -400,7 +473,7 @@ class DEOptimizer:
+             if evals < self.max_evals:
+                 remaining = self.max_evals - evals
+                 polish_evals = int(min(remaining // max(1, len(radii_ladder)),
+-                                       max(8 * self.dim, 20)))
++                                       max(12 * self.dim, 60)))
+                 if polish_evals > 1:
+                     new_gbest, new_gbest_f, evals, found = self._explore_basins(
+                         problem, gbest, gbest_f, evals, self.max_evals,
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index b6ef329..acf717b 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -118,6 +118,9 @@ class DiscreteDQNController(ParamController):
+         self.total_loss = 0.0
+         self.loss_history = []
+         self.current_sweep_reward = 0.0
++        # Previous normalised remaining gap, used by _shape_reward to turn the
++        # plateau-flat relative gain into a continuous closed-gap signal.
++        self._prev_gap = None
+ 
+         self.max_grad_norm = max_grad_norm
+         self.epsilon = epsilon_start
+@@ -135,6 +138,10 @@ class DiscreteDQNController(ParamController):
+             self.load(model_path)
+ 
+     def reset(self, problem_meta: Dict[str, Any]) -> None:
++        # A new problem starts a new gap trajectory; the closed-gap reward must
++        # not difference across problems (the optima are unrelated).
++        self._prev_gap = None
++        self.current_sweep_reward = 0.0
+         return None
+ 
+     def _obs_to_tensor(self, observation: Dict[str, Any]) -> torch.Tensor:
+@@ -223,15 +230,62 @@ class DiscreteDQNController(ParamController):
+ 
+         return dict(self.actions[idx])
+ 
++    def _gap_value(self, observation: Dict[str, Any]) -> float:
++        """Normalised log-distance from the incumbent to the known optimum.
++
++        `opt_val` is already carried in every observation dict, so this needs
++        no extra plumbing. When the optimum is unknown the feature degrades to
++        the fraction of the evaluation budget consumed, which is still
++        continuous and monotone in progress.
++        """
++        gbest_f = float(observation.get('gbest_f', 0.0))
++        opt_val = observation.get('opt_val', None)
++        if opt_val is not None:
++            try:
++                opt = float(opt_val)
++            except (TypeError, ValueError):
++                opt = None
++            if opt is not None and np.isfinite(opt) and np.isfinite(gbest_f):
++                return float(np.log1p(abs(gbest_f - opt)))
++        evals = float(observation.get('evals', 0.0))
++        max_evals = float(observation.get('max_evals', max(1.0, evals)))
++        return float(1.0 - min(1.0, evals / max(1.0, max_evals)))
++
++    def _shape_reward(self, reward: float, observation: Dict[str, Any]) -> float:
++        """Blend the caller's relative-gain reward with closed-gap progress.
++
++        The closed-gap term is the decrease in `_gap_value` since the previous
++        stored step, so the value function gets a usable, continuous signal on
++        plateaus where the raw relative gain is indistinguishable from zero.
++        Transitions are clipped to a sane range so a single huge jump cannot
++        dominate the TD targets.
++        """
++        gap = self._gap_value(observation)
++        prev_gap = getattr(self, '_prev_gap', None)
++        if prev_gap is None or not np.isfinite(prev_gap):
++            closed = 0.0
++        else:
++            closed = max(0.0, float(prev_gap) - gap)
++        self._prev_gap = gap
++        shaped = 0.35 * max(-1.0, min(1.0, reward)) + 0.65 * closed
++        return float(max(-1.0, min(1.5, shaped)))
++
+     def store_reward(self, reward: float, next_observation: Dict[str, Any], done: bool):
+-        """Store a complete transition (obs, action, reward, next_obs, done) in the replay buffer.
+-        
+-        Binary reward function:
+-            R_t = 1 if f_t < f_{t-1} (improved)
+-            R_t = 0 otherwise
++        """Store a complete transition (obs, action, reward, next_obs, done).
++
++        The caller's reward is the relative objective gain between generations;
++        on a long plateau that term is already ~0, which is why the DQN had
++        almost no gradient.  Here it is blended with the *reduction in the
++        normalised remaining gap*, i.e. how much of the log-distance between
++        gbest_f and the known optimum was closed by this step.  That term is
++        continuous, scale-free and non-zero whenever progress is made at any
++        magnitude, so the value function can learn to tell "still far from the
++        optimum" from "converged".  Both signals are kept continuous; nothing
++        here collapses to a binary improve/not-improve flag.
+         """
++        shaped_reward = self._shape_reward(float(reward), next_observation)
+         # Always track the current sweep return (for both train and test)
+-        self.current_sweep_reward += reward
++        self.current_sweep_reward += shaped_reward
+         
+         if not self.training:
+             return
+@@ -240,7 +294,7 @@ class DiscreteDQNController(ParamController):
+         transition = (
+             self._last_obs_tensor.clone(),
+             self._last_action_idx,
+-            reward,
++            shaped_reward,
+             next_obs_tensor.clone(),
+             done
+         )

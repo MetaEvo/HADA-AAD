@@ -1,0 +1,289 @@
+diff --git a/findings.md b/findings.md
+index 0737a1e..a13e92d 100644
+--- a/findings.md
++++ b/findings.md
+@@ -51,4 +51,38 @@ Append a short section per generation: what was tried, what worked, what failed,
+   attribution, so if a later run changes only the learning layer and the score
+   does not move, that is evidence the DQN is not the lever here; (H3) the retry
+   loop raises the number of generations that produce a scorable patch, which is
+-  a prerequisite for any of the above to be measurable..
+\ No newline at end of file
++  a prerequisite for any of the above to be measurable..
++
++## Generation 5 results, read this generation (gen_5 ran and scored)
++- Recorded (not reasoning): gen_4 and gen_5 both produced scorable patches. The
++  run no longer crashes and the retry loop from gen_4 works -- H3 from the
++  previous section is CONFIRMED so far.
++- Recorded, TRAIN split (train report.json, 8 problems, 1 seed -- NOT the tracked
++  validate number): gen_4 0.9890 (polish only), gen_5 0.9856 (polish + restart +
++  obs5). gen_1 train ~0.989, gen_2 train ~0.985.
++- The best TRACKED lineage score is still gen_1 = 0.96463 (validate). gen_4 and
++  gen_5 were never recorded on validate in this run's progress_info (the tracked
++  list only shows initial/gen_1 0.86316/0.96463). So the direction-set polish and
++  the restart have NO measured validate attribution yet. Do not claim they fixed
++  f16.
++- Recorded per-problem facts worth carrying forward:
++  * gen_4 (polish, no restart) train f10 0.9754 vs gen_1 0.9943 -> the polish
++    costs ~0.02 on f10. f15 actually improved 0.9418 -> 0.9609.
++  * gen_5 (polish + restart) train f10 0.9890 (recovered) but f15 fell to 0.9170.
++    Reading (hypothesis, not law): restart helps f10, hurts f15; the two
++    mechanisms compensate on the mean, so the mean barely moves (0.9890 ->
++    0.9856).
++  * f11 sits at 0.976-0.987 across all gens: a real, unrealised gap on both
++    splits. f11 is worth attention alongside f16.
++- CRITICAL correction made this gen: the guide said dim=10 / max_evals=5000, but
++  every recorded predictions.csv row has dimension=20, so max_evals=10000 and
++  pop_size=40 is a 20-D, 10000-eval problem. Any recipe sized for 5000 evals was
++  2x too small. Budget arithmetic in future recipes must assume dim=20,
++  max_evals=10000.
++- Two components of the gen_1 validate win (L1 polish, R1 restart) are now
++  PRESENT in the tree, so the highest-value untried change is NOT another restore.
++  It is changing HOW the budget is split: L2, a stage-wise alternation of DE and
++  Polish (k=3 chunks) instead of one terminal polish. Rationale: gen_4/gen_5 both
++  showed that a single terminal polish trade-off (f10 down / f15 up, then restart
++  flips it) -- alternating stages gives both sides of the trade-off instead of
++  choosing one.
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+index cde6744..6574499 100644
+--- a/hada_ext_bbob_guide.md
++++ b/hada_ext_bbob_guide.md
+@@ -13,33 +13,67 @@ mechanisms. It is a guide, not a law: you may test alternatives.
+   scores 1. So the denominator is the *initial population's* best fitness, and a
+   huge initial_gbest_f makes the problem nearly free; a small gap (f16) makes it
+   hard.
+-- max_evals = max(1000, dim * 500) with dim = 10 for this domain, i.e. 5000.
+-  pop_size is forced to 40 by the harness (swarm_size=40).
++- max_evals = max(1000, dim * 500) with **dim = 20** for this domain, i.e.
++  **10000** evaluations per problem (the recorded `predictions.csv` rows all show
++  `dimension,20`). An earlier version of this guide said dim=10/5000 -- that was
++  wrong.
++- pop_size is forced to 40 by the harness (swarm_size=40), independent of dim.
+ - Metrics are read from `stats`: `gbest`, `gbest_f`, `evals`, `iterations`,
+   `initial_gbest_f`.
+ 
+ ## 2. Measured scores (recorded, not guesses)
+-| split | f16 | f6 | f3 | f4 | f7 | f9 | mean |
++
++There are TWO splits and they must not be mixed up.
++- The TRACKED/lineage score (the number in
++  `outputs/.../progress_info_*.txt`) is the **validate** split: 6 problems
++  f3, f4, f6, f7, f9, f16, averaged over seeds 42..46.
++- The per-generation `generate_*/gen_N/bbob_unconstrained_eval/report.json` is
++  the **train** split: 8 problems f1, f2, f5, f8, f10, f11, f12, f15, 1 seed.
++  A train number is NOT comparable to a validate number. Never quote one as if
++  it were the other.
++
++Validate (tracked) -- recorded:
++| gen | f16 | f6 | f3 | f4 | f7 | f9 | mean |
+ |---|---|---|---|---|---|---|---|
+-| initial validate | 0.672 | 0.689 | 0.887 | 0.970 | 0.977 | 0.983 | 0.8632 |
+-| gen_1 validate | 0.8367 | 1.0000 | 0.9798 | 0.9897 | 0.9828 | 0.9988 | 0.9646 |
+-| gen_2 validate | 0.7737 | 1.0000 | 0.9883 | 0.9847 | 0.9904 | 0.9993 | 0.9561 |
++| initial | 0.672 | 0.689 | 0.887 | 0.970 | 0.977 | 0.983 | 0.8632 |
++| gen_1 (restart + coord polish + obs5) | 0.8367 | 1.0000 | 0.9798 | 0.9897 | 0.9828 | 0.9988 | 0.9646 |
++| gen_2 (same family, re-derived) | 0.7737 | 1.0000 | 0.9883 | 0.9847 | 0.9904 | 0.9993 | 0.9561 |
++| gen_3 | no patch produced (run crashed) | - | - | - | - | - | - |
++
++Train (per-gen report.json) -- recorded:
++| gen | f10 | f11 | f15 | f1/f2/f5/f8/f12 | mean |
++|---|---|---|---|---|---|
++| gen_1 | 0.9943 | 0.9871 | 0.9418 | ~1.0 | ~0.989 |
++| gen_2 | 0.9806 | 0.9758 | 0.9476 | ~1.0 | ~0.985 |
++| gen_4 (direction-set polish only) | 0.9754 | 0.9757 | 0.9609 | ~1.0 | 0.9890 |
++| gen_5 (polish + stagnation restart + obs5) | 0.9890 | 0.9790 | 0.9170 | ~1.0 | 0.9856 |
+ 
+-Reading: gen_1 (stagnation restart + coordinate pattern search + 5-feature obs)
+-raised the mean by +0.10. gen_2 re-applied roughly the same mechanisms and came
+-out 0.0085 LOWER, entirely because f16 dropped 0.8367 -> 0.7737. Both gens used
+-the SAME f16 instance set, so this is a real difference, not a different split.
+-Hypothesis: f16 (Weierstrass, narrow rugged basin, initial gap only ~35-40 units)
+-is sensitive to how the Endgame budget is spent; a coordinate-axis pattern search
+-gets stuck on its ridges and can even displace a good incumbent. Everything else
+-is at or near 1.0.
++Reading (mix of recorded numbers and reasoning; treat the reasoning as HYPOTHESES):
++- gen_1 raised the validate mean by +0.10 and the f16 jump was the whole story.
++- gen_2 was 0.0085 LOWER on validate purely from f16 (0.8367 -> 0.7737) on the
++  same instance set. => f16 is very sensitive to exactly how the endgame
++  refinement spends its evaluations.
++- The direction-set polish (L1 below) IS present in the current tree and is the
++  main low-level difference vs the gen_1 family. It kept the train mean high
++  (0.9890) but f10 got clearly worse than gen_1 (0.9754 vs 0.9943). So polish is
++  not a free win; it can displace a good DE incumbent if the budget is taken
++  from the DE too early.
++- Stacking the stagnation restart on top (gen_5) did NOT help the train mean
++  (0.9856 < 0.9890) and f15 dropped (0.9609 -> 0.9170). Hypothesis: restart
++  discards polish-refined individuals on problems that were already fine.
++- Validate numbers for gen_4/gen_5 are NOT in this log. Their effect on f16 is
++  UNMEASURED, so do not assume polish fixed f16.
+ 
+-=> The single remaining bottleneck is f16. f3/f6/f7/f9 are essentially saturated.
++=> f16 is still the only large validate gap; f3/f4/f6/f7/f9 are saturated.
++=> The four problems worth any budget are f16 (validate) and f10/f11/f15 (train).
+ 
+ ## 3. State of the source you inherit
+ `metabbo/` is frequently reset to the plain baseline: a single fixed F/CR DE,
+-`obs_dim=3`, binary reward. The mechanisms that scored gen_1's 0.9646 are
+-usually NOT present. Check with the editor before designing anything new.
++`obs_dim=3`, binary reward, no restart, no polish. As of the gen_5 snapshot the
++working tree DOES contain `_direction_set_polish` plus the reserved polish budget
++(L1) and `_restart_population` plus the stall trigger (R1), while
++`meta_learning.py` is still baseline `obs_dim=3`. Always view the two files first
++and trust what you see, not this paragraph.
+ 
+ ### Restore recipe (only if missing; verify by viewing first)
+ R1 Stagnation restart: keep a `stall` counter (reset on gbest improvement),
+@@ -48,9 +82,25 @@ R1 Stagnation restart: keep a `stall` counter (reset on gbest improvement),
+    fill the rest half with `gbest + randn(dim)*0.2*(ub-lb)` and half uniform,
+    `new_size = max(10, int(pop_size*0.75))`, evaluate each new sample counting
+    one eval, update gbest, reset stall. Guard `pop_size > 10` and remaining budget.
+-R2 Final local polish: reserve `polish_budget = int(min(max(2*dim, 0.05*max_evals), 0.12*max_evals))`
+-   and run the DE loop only to `search_limit = max(pop_size, max_evals - polish_budget)`.
+-   See section 4 for what the polish step should do.
++R2 Stage-wise DE/polish hybrid (this REPLACES "one terminal polish"):
++   chop the evaluation budget into k=3 stages. Total polish reservation
++   `polish_total = int(0.12 * max_evals)` = 1200 evals at dim=20.
++   Each stage runs DE until `stage_limit = evals + (max_evals - polish_total)//3`
++   then calls `_direction_set_polish(problem, gbest, gbest_f,
++   polish_total//3, rng)` with `step=0.05` normalised, and writes the improved
++   incumbent back as pop[argmax(fitness)] before DE resumes. After the last
++   stage there is one final polish with any remaining evals. This gives f16
++   three separate passes through its rotated valley while f10/f15 keep ~88%
++   of their DE budget, which is exactly the trade-off gen_4/gen_5 measured.
++   Keep the polish helper's only-improving acceptance so saturated problems
++   cannot regress.
++R2b (what the polish step does) Powell-style direction set in the normalised
++   [0,1]^dim box: dirs = eye(dim); step=0.05; per sweep probe +-step along each
++   dir, keep the better sign if it strictly improves, do up to 2 expansion
++   steps, then replace the lowest-gain dir with normalised `y - y_begin` and do
++   one extra step along it; if the whole sweep failed, step *= 0.5 (stop at
++   1e-8). Returns (x_best, f_best, evals_used). Dim=20, so a full sweep is 40-80
++   evals and a 400-eval stage is ~5-10 refinements.
+ R3 Learning layer: observation `[progress, rel_improve, gbest_f_norm, stall_frac, gap_norm]`
+    with `obs_dim=5`, `stall_frac = stall/stall_limit`, `gap_norm = tanh(log1p(|init_f-gbest_f|)/10)`.
+    `store_reward(improved, next_obs, done)` must be called once per generation and
+@@ -58,41 +108,50 @@ R3 Learning layer: observation `[progress, rel_improve, gbest_f_norm, stall_frac
+    must tolerate a width-mismatched checkpoint: build `own = net.state_dict()`,
+    copy only shape-matching entries, `load_state_dict(own)`, refresh target_net.
+ 
+-## 4. Ranked queue of UNTRIED mechanisms (pick one, say why)
+-### Low-level (ec_algorithm.py)
+-L1 **Direction-set / Powell-style local search** (highest expected value for f16).
+-   Replace pure coordinate sweeps with a direction set that is updated from
+-   accepted displacement vectors (u = new_x - old_x), so the search follows the
+-   rotated ridges instead of the axes. Cheap, deterministic, no gradient needed.
+-### also
+-L2 **Bigger, better-spent polish budget**: give the local stage 20-30% of the
+-   budget, start `step = 0.05*(ub-lb)` (not 0.1), and re-run the local stage a
+-   second time after a restart rather than only at the very end.
+-L3 **IPOP-style scheduled restarts**: restart unconditionally every fixed slice
+-   of the budget with a population that GROWS (pop*2 on even restarts, capped by
+-   remaining budget), keeping the global best. Different from R1's single
+-   threshold trigger.
+-L4 **Mixed mutation**: alternate DE/rand/1 (explore) and DE/current-to-best/1
+-   (exploit) with a schedule in progress, instead of one fixed mutation.
+-L5 **Quasi-Newton-ish rank-1 polish**: from gbest, estimate a diagonal scaling by
+-   the accepted step lengths per direction and normalise the step componentwise.
++## 4. Ranked queue of mechanisms (pick ONE, say why)
++
++Status markers: [PRESENT] = already in the gen_5 tree (do not re-add), [TRIED]
++= measured, see section 2, [UNTRIED] = safe to pick now.
+ 
+-### Learning layer (meta_learning.py) - only if low-level has no idea left
+-M1 **Continuous log-space reward shaping**: reward = log1p(max(0, init_f - f_new))
+-   instead of 1/0 on global-best improvement. On multimodal problems the binary
+-   reward is almost always 0.
+-M2 **Per-sweep epsilon schedule**: `reset()` restarts epsilon at 1.0 and decays it
+-   over the sweep (e.g. 1.0 -> 0.1 over ~30 generations). A global 0.999 decay
+-   means later problems train fully greedy.
+-M3 **Extend the action space** to also pick the mutation style or the population
+-   shrink factor; this requires changing the caller in ec_algorithm.py too, and
+-   `step` must still return a dict containing float `F` and `CR`.
+-M4 **Observation**: add `dim/50`, `evals/max_evals`, and population diversity
+-   (std of fitness or mean pairwise distance). Keep the tolerant loader.
++### Low-level (ec_algorithm.py)
++- [PRESENT/TRIED] L1 Direction-set / Powell-style local search
++  (`_direction_set_polish`, budget 5..12% via `polish_budget`). Kept the train
++  mean high but f10 regressed vs gen_1, so polish CAN cost a good incumbent.
++- [PRESENT/TRIED] R1 stall-triggered restart (`_restart_population`). On the
++  train split it did not help and f15 dropped. Do not stack it unattended.
++- **L2 [UNTRIED, TOP PICK] Sequential (stage-wise) hybrid instead of a single
++  terminal polish.** The two measured failures above both come from spending the
++  budget in ONE place. Instead: run DE, then a polish, then return the refined
++  incumbent into the population (already done in R1's helper) and let DE
++  continue, then polish again -- i.e. 2-3 alternating stages (each polish ~4-6%
++  of the budget, `step=0.05` in normalised box, shrinking to 0.01, and stop
++  when a sweep yields no gain). f16 benefits from more than one endgame pass
++  through the rotated valley; f10/f15 keep their DE budget. Concretely: keep the
++  existing `search_limit` reservation, but split it into k=3 chunks and run the
++  full sweep loop + `_direction_set_polish` once per chunk.
++- **L3 [UNTRIED] Mixed mutation DE/rand/1 <-> DE/current-to-best/1.** Alternate
++  by progress: first half rand/1 (explore, helps multimodality), second half
++  current-to-best/1 (exploit, helps f10/f11/f15 which sit just short of opt).
++  Cheap, only touches the mutation line, keeps pop_size/search_limit intact.
++- **L4 [UNTRIED] Best-of-both acceptance in the polish:** accept a move only if
++  it improves; on a failed sweep, instead of just halving `step`, also refresh
++  ONE direction from a random unit vector (restart the direction set occasionally)
++  so Powell cannot collapse onto a degenerate basis in 20-D.
+ 
+-### Cross-cutting
+-X1 Audit budget accounting: exactly one `evals` counter; increment on every
+-   `evaluate_problem` call including initialisation, restarts and polish.
++### Learning layer (meta_learning.py) -- still baseline obs_dim=3 in the tree
++- **M1 [UNTRIED] Continuous log-space reward** = `log1p(max(0, prev_f - f_new))`
++  (or clipped-to-RI-gap normalised version) instead of 1/0 on global-best
++  improvement. NOTE: the harness trains online during the scored run, so this is
++  a real lever, but it has NEVER been given a measured attribution.
++- **M2 [UNTRIED] Per-sweep epsilon schedule** in `reset()`. Global 0.999 decay
++  means later problems train fully greedy; restarting epsilon per problem keeps
++  exploration alive across all 10000-eval sweeps.
++- [TRIED-UNATTRIBUTED] M4 observation width 5 (`stall_frac`, `gap_norm`) came in
++  with gen_1 and was co-applied with the low-level changes; it was never
++  isolated. If you add it, ALSO add the tolerant `load()` (R3) or training
++  restarts silently.
++- **M3 [UNTRIED, low priority]** extend the action space to also pick mutation
++  style; requires editing the caller too, `step` must still return float F/CR.
+ 
+ ## 5. Hard constraints (breaking these scores 0)
+ - `DEOptimizer(dim, lower_bounds, upper_bounds, max_evals, params=..., controller=..., swarm_size=40)`
+diff --git a/task_agent.py b/task_agent.py
+index 429ee9f..a650ae2 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -61,16 +61,29 @@ measured per-problem scores, a restore recipe for mechanisms that scored well in
+ earlier generations, the hard API constraints, and a ranked queue of untried
+ mechanisms. findings.md records what was already tried and which hypotheses failed.
+ 
+-Key facts from the recorded scores: the only problem still leaving score on the
+-table is f16 (Weierstrass); f3/f6/f7/f9 are essentially saturated, so do not spend
+-the run improving them, and do not regress them. Most of the useful work left is
+-local search quality on narrow rotated rugged basins.
++Key facts from the recorded scores: on the validate split the only problem
++still leaving score on the table is f16 (Weierstrass); f3/f6/f7/f9 are essentially
++saturated there. On the train split the near-optimum problems are f10/f11/f15.
++Do not spend the run on f3/f4/f6/f7/f9, and do not regress them. Most of the
++useful work left is the balance of exploration vs endgame local search on narrow
++rotated rugged basins.
+ 
+ Step 0 (do this first): view `/hada/metabbo/ec_algorithm.py` and
+-`/hada/metabbo/meta_learning.py` and check whether the mechanisms the guide says
+-scored well are actually present. The source is often reset to the plain baseline.
+-If a high-value mechanism is missing, restore it using the guide's recipe before
+-spending effort on anything else.
++`/hada/metabbo/meta_learning.py` and check what is already present. The source is
++often reset to the plain baseline; in the gen_5 snapshot the direction-set polish
++(L1) and the stall restart (R1) are present while the learning layer is baseline.
++If a high-value mechanism the guide marks [PRESENT] is missing, restore it with
++the guide's recipe before designing anything else. Do NOT re-add a mechanism that
++is already there -- re-applying L1/R1 is how the previous two generations wasted
++runs.
++
++What to try this generation: read section 4 of the guide and pick the highest
++item marked [UNTRIED] that you trust, state which one and which split problem it
++targets. L2 (stage-wise DE/polish alternation instead of a single terminal polish)
++is the current top pick; L3 (mixed mutation) and M1/M2 (learning layer) are the
++alternatives. If you change the learning layer this run, leave the low-level
++search untouched, and vice versa -- one layer per run so the effect is
++attributable.
+ {prev_context}
+ Rules:
+ 1. Read the source code first, and `/hada/hada_ext_bbob_guide.md`.

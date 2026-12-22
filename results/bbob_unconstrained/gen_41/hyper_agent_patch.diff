@@ -1,0 +1,260 @@
+diff --git a/findings.md b/findings.md
+index 5ef4aa1..39ce25a 100644
+--- a/findings.md
++++ b/findings.md
+@@ -40,6 +40,53 @@ Append a short section per generation: what was tried, what worked, what failed,
+   generations produce a scorable patch, which is a prerequisite for any of the above
+   to be measurable.
+ 
++## Generation 7 (hyper-agent turn; gen_13/23/35/37/38 results now known)
++Recorded facts this turn (from `outputs/generate_20261114_030528_051456/`):
++- gen_38 (last completed generation) train report score 0.99063, validate 0.96357 over
++  6 problems: f16 0.8374, f3 0.9702, f4 0.9764, f7 0.9976, f9 0.9998, f6 1.0000.
++  gen_37 train 0.99133, gen_13 train 0.98969. Best-ever validate is still gen_10 0.97945
++  (train 0.99706), whose per-problem validate was f16 0.9417, f3 0.9725, f4 0.9686.
++- gen_38 inherited TWO parent lineages (gen_10 and gen_15 patch diffs re-applied), so
++  parent patches ARE re-applied and the source is NOT always the plain baseline. This
++  supersedes the earlier `a0bbda6` inheritance note as a general rule: check, do not
++  assume. Recorded evidence: gen_38's generate.log lists "Applied 4 out of 4 patch
++  files" including metabbo/shade_core.py creation.
++- The recorded verdict on mechanisms is now clear enough to act on:
++  (a) the SHADE success-history mutation (mem_F/mem_CR Cauchy sampling,
++      current-to-pbest/1 + archive + LPSR) measured 0.9687 validate (gen_7) vs 0.97945
++      for a plain-ish DE core (gen_10) -> REVERT it, it is in the source today.
++  (b) N7 descent-conditioned endgame measured f16 0.8374 vs 0.9417 for a fixed large
++      endgame -> N7 FAILED; the condition fires almost always so the 8% tail wins. It
++      is in the source today and must be replaced with a FIXED 20-22% budget.
++  Reasoning (mine, not measured): f16 is the only problem that ever swings by >0.01,
++  so it is the only real lever; the smooth ellipsoids f3/f4 are all >=0.97 under
++  every variant tried, which argues against spending more generations on rebalancing
++  and for spending them on per-dimension polish quality (N8).
++Changes this turn:
++1. `hada_ext_bbob_guide.md`: added the gen_38 recorded rows + the N7 failure verdict;
++   replaced the stale "current source is gen_4 shape / restore R5-R8" paragraph with
++   the R10 target and an explicit REVERT instruction; added section 4c naming R10 as
++   the pick and N8 (per-dimension step vector in `_direction_set_polish`) as the one
++   new mechanism; kept 4c-old/4d for history. Single guide, no competitor created.
++2. `task_agent.py`: step 0 now describes R10 and names the two mechanisms to REVERT
++   with the measured numbers and concrete replacement code; the bottleneck section now
++   carries both gen_10 and gen_38 per-problem rows and states f16 is the only lever;
++   the owed learning-layer change switched from M1 (already present and working) to
++   M4-lite (add `evals/max_evals` and `dim/50`, obs_dim 8, tolerant loader); the
++   reply template was rewritten so attributions are unambiguous.
++3. `hyper_agent.py` step 2a was corrected: parent patches are re-applied, so "restore"
++   usually means "revert what measured worse plus restore what measured best".
++Hypotheses (explicitly not laws):
++- H8: reverting SHADE + N7 to the R10 shape and adding nothing else will recover close
++   to 0.979 validate. To be tested by the next generation; if it lands near 0.979 then
++   the only genuine gain left is a new search mechanism, not more restoring.
++- H9: N8 (per-dimension steps) lifts f3/f4 (rotated ill-conditioned ellipsoids) by
++   >=0.005 each because one scalar step cannot serve both the long and short axes;
++   falsified by a flat f3/f4 next run.
++- H10: M4-lite (obs_dim 8) cannot hurt the score directly -- with the tolerant loader
++   it only changes which Q-values the controller reads -- so a score drop after this
++   generation should be attributed to the search-layer change, not to the obs bump.
++
+ ## Generation 6 (hyper-agent turn; the scored gen_5/gen_6/gen_7 results are now known)
+ Recorded facts this turn (from `outputs/generate_20261114_030528_051456/`):
+ - progress_info validate bests: [0.86316, 0.96463, 0.96463, 0.96463, 0.96463,
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+index fb9a93e..9937703 100644
+--- a/hada_ext_bbob_guide.md
++++ b/hada_ext_bbob_guide.md
+@@ -14,6 +14,17 @@ below are `recorded`, not guessed, unless a line says otherwise.
+   gen_4 0.96463, gen_5 0.96463, gen_6 0.96463, gen_7 0.96870 (SHADE bundle),
+   gen_8 0.96463?, gen_9 0.96463?, **gen_10 0.97945 = BEST validate ever measured**
+   (its train score was also the best ever, 0.99706, so this is not a validate-only fluke).
++- Recorded for later runs (none of them got back to gen_10's validate score):
++  gen_13 train 0.98969, gen_37 train 0.99133,
++  **gen_38 validate 0.96357 / train 0.99063** with per-problem
++  f16 0.8374, f3 0.9702, f4 0.9764, f7 0.9976, f9 0.9998, f6 1.0000.
++- Recorded lesson from gen_38: the N7 "descent-conditioned endgame" CONDITION fires
++  almost always (the DE keeps improving a little on nearly every problem), so the tiny
++  8% tail is taken instead of the 22% one. f16 fell 0.9417 -> 0.8374 (-0.104, giving
++  back the whole gen_10 f16 gain) while f3/f4 moved only +0.003/+0.008. Conclusion
++  (recorded, not inferred): N7 as implemented FAILED -- do not re-apply it. A FIXED
++  large terminal endgame (N1, 20-22%) has measured better than every conditioned
++  variant tried so far.
+ - Recorded train scores (`report.json`, best-generation file): initial 0.8632, gen_1 0.9903,
+   gen_4 0.9890, gen_5 0.9856, gen_6 0.9683, gen_7 0.9921, gen_8 0.9937, gen_9 0.99534,
+   **gen_10 0.99706 = best train ever measured**. Train is essentially saturated; the wins
+@@ -47,11 +58,14 @@ below are `recorded`, not guessed, unless a line says otherwise.
+   source first. If a recipe in section 3 is missing, restore it in this patch AND add
+   your one new mechanism in the same patch. "One new mechanism per generation on top of
+   a freshly reset baseline" is why the lineage stalled after gen_1.
+-- Recorded: the current `metabbo/ec_algorithm.py` is roughly the gen_4 shape -- it has
+-  R1 (restart), R2 (terminal budget reserve), R4 (direction-set polish) and L7
+-  (memetic triggers), but it does NOT have the gen_7 mechanism set (R5-R8 below).
+-  gen_7 is the best measured configuration on BOTH splits (train 0.9921, validate
+-  0.9687), so restoring R5-R8 is the highest-value action this generation.
++- Recorded: the source you inherit is usually NOT the best configuration. As of the
++  last generation it carries R1 (restart), R2 (budget reserve), R4 (direction-set
++  polish), L7 (memetic triggers), the R5-R7 SHADE stack (current-to-pbest/1 +
++  success history + archive + LPSR), a 6-dim observation and the FAILED N7
++  conditioned endgame. The best measured configuration (gen_10) is **R10**: DE core
++  + FIXED large N1 endgame (22%). So the highest-value action is to REVERT the
++  SHADE stack to the plain current-to-best core and REVERT N7 to the fixed 22%
++  endgame, THEN add one new mechanism.
+ 
+ ## 3. Restore recipes (only what is missing; apply verbatim-ish)
+ R1 Stagnation restart (present in the scored gen_1 run). Keep `stall`, reset it on a
+@@ -164,7 +178,32 @@ M-series (learning layer). M1 is OWED/IN PROGRESS this generation: bounded
+    `evals/max_evals`, diversity; M5 controller ablation to prove the DQN is a lever.
+    Keep the tolerant loader whenever obs_dim changes.
+ 
+-### 4c. Next-best single pick this generation
++### 4c. THE PICK THIS GENERATION: restore R10, then add N8
++R10 = the best measured configuration (gen_10, validate 0.97945 / train 0.99706).
++It is the source-level state you should aim for:
++  - R1 stagnation restart, R2 budget reserve, R4 direction-set polish, L7 memetic
++    triggers -- all four should be present (they are in the current source).
++  - DE mutation core = **DE/current-to-best/1**, NOT the SHADE success-history stack.
++    If you see `mem_F`/`mem_CR`/`archive`/`p_idx` current-to-pbest code, it was
++    measured WORSE than the plain core (gen_7 0.9687 vs gen_10 0.97945) -- remove
++    the success-memory sampling, keep the archive only as the r2 donor if you want,
++    and use `F_base`/`CR_base` from the controller directly (no Cauchy blending).
++  - Terminal endgame = **FIXED** `polish_budget = clip(0.20..0.22*max_evals, >= 2*dim)`,
++    i.e. `search_limit = max_evals - polish_budget`, plus the N1 multi-start (3
++    re-seeded neighbours around gbest, then the direction-set polish). NO descent
++    conditioning: the N7 condition measured badly (f16 0.8374 vs 0.9417).
++  - Observation 6-dim with `pop_frac` (keep the tolerant loader in `load()`).
++  - Reward: bounded partial-credit already exists (M1); keep it.
++Then add exactly ONE new mechanism. The recommended one this generation is **N8**:
++  N8 Direction-set polish with per-dimension step vector AND 2-d coordinate probes.
++     `_direction_set_polish` currently probes every direction with ONE scalar step and
++     re-runs a two-step extension; make `step` a length-`dim` vector (init 0.1 all),
++     and after a failed sweep halve ONLY the dimensions whose probe made no gain
++     (others keep their step). This is the standard remedy for rotated
++     ill-conditioned quadratics (f3/f4) where the long axes need small steps and the
++     short axes need big ones; it is search-layer, cheap, and cannot regress the
++     incumbent because only strictly improving moves are accepted.
++### 4c-old. legacy picks (superseded)
+ If R5-R8 are missing: restore them. If they are present: N1 (f16 endgame) is the
+ highest-value new mechanism, and pair it with one M-series change only if the patch
+ stays small enough to be verifiable by eye.
+diff --git a/hyper_agent.py b/hyper_agent.py
+index 106fe2f..91fc976 100644
+--- a/hyper_agent.py
++++ b/hyper_agent.py
+@@ -45,8 +45,8 @@ Inputs:
+ Work:
+ 1. Read `/hada/findings.md`, the latest generation results, and the current sources.
+ 2. Decide what is holding performance back and fix it by changing the task agent, your own prompt, or a new helper file. Draw on the generation diffs and `/hada/findings.md` to see what is already covered. Both layers, the low-level search and the learning layer, must keep being explored and modified.
+-2a. Verify inheritance before designing anything new. `metabbo/` is often reset to the plain baseline and the mechanisms that scored well earlier are absent (the diffs show the same pre-image hash `a0bbda6` for gen_1, gen_2 and gen_4). View the current sources first; if a mechanism that already scored is missing, the highest-value change this generation is to make the task agent restore it AND add one new mechanism in the same patch.
+-2b. Keep `/hada/hada_ext_bbob_guide.md` current in the same generation that scores something: update its recorded-score table and move tried mechanisms into a "already applied" list. Do not create a second competing guide file.
++2a. Verify inheritance before designing anything new. Parent patches ARE re-applied, so the source is usually the last selected parent's state, not the plain baseline: it typically contains mechanisms that were measured WORSE (the SHADE success-history core that scored 0.9687, and the N7 conditioned endgame that collapsed f16 to 0.8374) alongside ones that scored best. Therefore "restore" here often means REVERT: the highest-value patch is usually (delete the bad mechanism that is present) + (restore the best-measured mechanism set) + (add one new mechanism). Say explicitly in the task agent prompt which mechanisms must be deleted. View the current sources first.
++2b. Keep `/hada/hada_ext_bbob_guide.md` current in the same generation that scores something: update its recorded-score table AND that generation's per-problem rows, and move tried mechanisms into an "already applied" list with the measured verdict (kept / reverted / failed). Do not create a second competing guide file.
+ 3. One of the mechanisms you schedule must be a learning-layer change every other
+ generation at most (obs_dim / reward shaping / action space / epsilon schedule);
+ the search layer alone has been tuned for most of the run.
+diff --git a/task_agent.py b/task_agent.py
+index 9051cbe..4abde78 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -57,42 +57,55 @@ constructible signatures intact, and leave no debug output in `metabbo/`.
+ 
+ Step 0, before designing anything new: read `/hada/hada_ext_bbob_guide.md` and
+ `/hada/findings.md` (both short and authoritative), then VIEW the current sources.
+-`metabbo/` is reset to the plain baseline between generations, so a mechanism that
+-scored well earlier is often absent. The best measured configuration is NOT the
+-SHADE bundle (gen_7 with SHADE scored validate 0.9687); it is the plain-DE core
+-plus refinement set **R9** = R1 stagnation restart, R2 terminal budget reserve,
+-R4 direction-set polish, L7 interleaved memetic triggers, LPSR population shrink,
+-N1 multi-start terminal polish (3 re-seeded probes + big polish budget), and the
+-6-dim controller observation (`pop_frac`). That combination measured validate
+-0.97945, the highest ever recorded. Check each R9 ingredient explicitly in
+-`ec_algorithm.py` and in `meta_learning.py` (`obs_dim` == 6, `pop_frac` used).
+-If one is missing, restore it. Do NOT swap the DE core out for a SHADE/
+-current-to-pbest/1 success-history core: that exact swap was measured worse.
+-Then add exactly ONE new mechanism from the guide's section 4b queue, on top of
+-the restore, and say in your reply which R9 ingredients were already present,
+-which you restored, and which single new id you added.
++`metabbo/` is reset/patched between generations, so a mechanism that scored well
++earlier is often absent, and a mechanism that scored badly is often PRESENT.
++The best measured configuration is **R10** (gen_10, validate 0.97945, the highest
++ever recorded; train 0.99706, also the highest). R10 = R1 stagnation restart,
++R2 terminal budget reserve, R4 direction-set polish, L7 interleaved memetic
++triggers, a PLAIN DE/current-to-best/1 mutation core driven directly by the
++controller's F/CR, a FIXED ~20-22% terminal endgame with N1 multi-start (3
++re-seeded probes then the direction-set polish), and the 6-dim controller
++observation (`pop_frac`).
++Check each R10 ingredient explicitly in `ec_algorithm.py` and in
++`meta_learning.py` (`obs_dim` == 6, `pop_frac` used). Two measured-much-worse
++mechanisms are often in the source and MUST be reverted:
++  (a) the SHADE success-history mutation (mem_F/mem_CR Cauchy sampling,
++      current-to-pbest/1, p_idx). It scored 0.9687 (gen_7) vs 0.97945 for the plain
++      core. Replace it with `mutant = x_i + F*(x_best - x_i) + F*(x_r1 - x_r2)`
++      using F_base/CR_base straight from the controller (0.9/0.1 binomial crossover
++      is fine), no success memory.
++  (b) the N7 descent-conditioned endgame. Its condition fires nearly always so the
++      polish got only 8% and f16 collapsed 0.9417 -> 0.8374 (gen_38). Replace it with
++      a FIXED polish_budget = int(min(max(2*dim, 0.20*max_evals), 0.22*max_evals)) and
++      search_limit = max_evals - polish_budget; the DE then simply stops there.
++Then add exactly ONE new mechanism. This generation's pick is **N8** from the
++guide: per-dimension step vector in `_direction_set_polish` (init 0.1 per dim; on
++a sweep with no net gain, halve only the dims whose two probes gave no gain).
++Keep the tolerant checkpoint loader whenever obs_dim changes. In your reply say
++which R10 ingredients were already present, which you restored/reverted, and the
++one new id you added.
+ 
+ If you change `obs_dim`, change it consistently in `meta_learning.py`
+ (`DiscreteDQNController.__init__`) AND in both observation dicts fed from
+ `ec_algorithm.py`, and keep the tolerant checkpoint loader (copy only shape-matching
+ entries, refresh `target_net`) so a mismatched `dqn_model.pt` never crashes.
+ 
+-Measured bottleneck, most recent validate run (score 0.97945 over 6 problems):
+-f16_i1 0.9417, f3_i1 0.9725, f4_i1 0.9686, f7 0.9941, f9 0.9998, f6 1.0000. Compared
+-with the earlier SHADE run (f16 0.8422, f3 0.9864, f4 0.9857) the N1 endgame
+-clearly BOUGHT f16 (+0.099) but PAID for it on the two smooth ill-conditioned
+-ellipsoids (f3 -0.014, f4 -0.018). So the shape of the remaining work is a
+-REBALANCE, not more endgame: keep the f16 gain while giving the smooth quadratic
+-basins their progress back (guide id N7). The single most valuable change is an
+-endgame whose size is conditioned on whether the DE is still descending -- a fixed
+-20% terminal polish is simultaneously too much for f3/f4 and not enough for a
+-rugged f16 restart.
+-
+-This generation also owes ONE small learning-layer change (search layer work has
+-dominated): use M1 in the guide -- partial-credit reward -- replacing the binary
+-`improved = 1.0 / 0.0` in `ec_algorithm.py` with a bounded continuous reward.
+-Keep the reward a plain float so `store_reward(reward, next_obs, done)` is
+-unchanged, keep it in [0, 1] so `current_sweep_reward` stays interpretable.
++Measured bottleneck, two most recent validate runs (6 problems):
++  gen_10 (best, validate 0.97945): f16 0.9417, f3 0.9725, f4 0.9686, f7 0.9941, f9 0.9998, f6 1.0000.
++  gen_38 (latest, validate 0.96357): f16 0.8374, f3 0.9702, f4 0.9764, f7 0.9976, f9 0.9998, f6 1.0000.
++So the ONLY reliable lever ever measured is f16 (Weierstrass): it swings +-0.10 with
++the endgame size while every other problem stays >= 0.97. A big FIXED endgame is what
++bought f16 (0.9417); the conditioned 8% tail gave it back (0.8374). Preserve the
++f16 gain with the fixed 20-22% endgame, and get the smooth ellipsoids back
++individually with N8's per-dimension steps, not by shrinking the endgame.
++
++This generation also owes ONE learning-layer change, because the search layer has
++absorbed most of the attention. Use **M4-lite** (guide section 4b, M-series): add
++`evals / max_evals` and `dim / 50` to the observation dict in `ec_algorithm.py`
++(both the step-time `obs` and the `next_obs` used by `store_reward`), bump
++`DiscreteDQNController.__init__(obs_dim=8)` (the default), and keep the tolerant
++loader. Cheap, no reward-shape change, and it gives the controller the one signal
++it lacks (how far into the budget it is).
+ 
+ Explore both layers, the low-level search (`ec_algorithm.py`) and the learning layer
+ (`meta_learning.py`), over successive generations.
+@@ -109,13 +122,14 @@ Rules:
+ 6. Modify both layers over time; do not stay on one.
+ 
+ When the change is applied, reply with a `response` field that (a) states which
+-R9 ingredients were ALREADY present in the source and which you restored, (b) names
+-the ONE new search-layer mechanism you added by its guide id, and (c) names the M-series
+-learning-layer change you made (M1 partial-credit reward is owed this generation
+-unless the source already has a non-binary reward), and (d) names the problem you
+-expect each to help. Later generations use this for attribution, so be specific:
++R10 ingredients were ALREADY present in the source and which you restored or reverted
++(say explicitly whether you removed the SHADE success-memory mutation and whether you
++replaced the conditioned endgame with the fixed 20-22% one), (b) names the ONE new
++search-layer mechanism you added by its guide id, (c) names the M-series learning-layer
++change you made (M4-lite with obs_dim 8 is owed this generation), and (d) names the
++problem you expect each to help. Later generations use this for attribution:
+ <json>
+-{{"response": "R9 already present (restart, reserve, direction-set polish, memetic triggers, LPSR, 6-dim obs); added N7 descent-conditioned endgame so the terminal polish gets 8% of budget when DE is still descending and 22% when it has stalled, targeting f3/f4 without losing f16; added M1 partial-credit reward = clip((f_prev - f_new)/(|f_prev|+1e-12), 0, 1) with a small constant floor so saturated basins are not all-zero; expects f3/f4 validate RI back to ~0.986 and f16 to stay >= 0.94"}}
++{{"response": "R10: restart/reserve/direction-set polish/memetic triggers/6-dim obs already present; reverted the SHADE success-history mutation (mem_F/mem_CR, current-to-pbest/1) to plain DE/current-to-best/1 with controller F/CR; reverted N7 to a fixed polish_budget = clip(0.20..0.22*max_evals, >= 2*dim) keeping the 3-probe N1 multi-start; added N8 per-dimension step vector in _direction_set_polish (halve only non-gaining dims after a dry sweep) to recover f3/f4; added M4-lite (obs gains evals/max_evals and dim/50, obs_dim=8) so the controller sees budget progress. Expects f16 to stay ~0.94 and f3/f4 back to ~0.986"}}
+ </json>"""
+         new_msg_history = chat_with_agent(
+             instruction,

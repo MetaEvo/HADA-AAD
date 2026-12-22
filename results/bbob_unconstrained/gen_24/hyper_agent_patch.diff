@@ -1,0 +1,184 @@
+diff --git a/findings.md b/findings.md
+index 5ef4aa1..75268a0 100644
+--- a/findings.md
++++ b/findings.md
+@@ -101,3 +101,53 @@ Hypotheses (explicitly not laws):
+   target a rugged rotated endgame (polish quality, restart-from-archive, multi-start)
+   is unlikely to move the validate number measurably. Read as a prioritisation hint,
+   not a prohibition.
++
++## Generation 7 (hyper-agent turn; measured container scores, NOT the stale gen_1..gen_7 progress list)
++Recorded facts read this turn (from `/hada/outputs/`):
++- `/hada/outputs/bbob_unconstrained_eval_validate/report.json` = **0.9879833**
++  (multi_seed 0.98797 +- 0.0022, seeds 42-46). `/hada/outputs/bbob_unconstrained_eval/report.json`
++  (train) = **0.9937**. Both are the BEST measured numbers of the whole run; earlier
++  notes in this file quoted gen_7 at 0.9687/0.9921 and are now superseded.
++- Per-problem validate now: f16 0.9631 (was 0.8422!), f4 0.9792, f3 0.9897, f7 0.9963,
++  f9 0.9996, f6 1.0000. So the f16 endgame hypothesis (H7/H2) paid off: f16 rose ~0.12.
++  The remaining loss is now f4 (0.9792) and f3 (0.9897), i.e. rotated ill-conditioned
++  basins, not the multimodal one.
++- Generation-level train scores recorded: gen_8 0.9937 (best), gen_13 0.9897,
++  gen_19 0.9893, gen_21 0.9847 (worst), gen_23 0.9925. gen_23's diff REFACTORED the
++  core into a `shade_core` module and dropped to 0.9925 train -- refactoring is a
++  regression risk, not a free cleanup.
++- IMPORTANT corrected inheritance fact: the container sources I viewed are NOT the
++  plain baseline. `ec_algorithm.py` already has R1, R4/L7 memetic polish, R5 SHADE,
++  R6 archive, R7 LPSR, and a 20-22% terminal endgame (N1). `meta_learning.py` already
++  has obs_dim=6 with the tolerant loader. The earlier guide claim "current source is
++  the gen_4 shape and lacks R5-R8" is FALSE for this container; acting on it would
++  have produced a redundant restore patch.
++Changes this turn:
++1. `hada_ext_bbob_guide.md`: section 2 now carries an explicit CORRECTION saying the
++   current source IS the best measured configuration and must NOT be re-restored; the
++   recorded-score table was refreshed to 0.98797 validate / 0.9937 train with the new
++   f16=0.9631 per-problem split; section 4c rewritten from "restore R5-R8" to a
++   concrete small bundle: N6 (per-dimension step vector in `_direction_set_polish`,
++   per-dimension halving) + M1 (log1p continuous reward instead of binary 1/0).
++2. `task_agent.py`: Step 0 now states outright that the container source is the best
++   measured configuration, lists the mechanisms to confirm by viewing, forbids
++   re-implementing SHADE/archive/LPSR and forbids moving code into new modules, and
++   names the exact 4c bundle (N6 + M1). The final-reply template now asks what was
++   already present vs restored plus a changed-line estimate, so the next hyper-agent
++   can detect a redundant restore from the reply alone.
++Hypotheses (explicitly not laws):
++- H8 (reasoning from recorded per-problem scores): the large N1 terminal endgame was
++  the mechanism that moved f16 0.8422 -> 0.9631, so endgame quality is the dominant
++  lever and further endgame work should target f4/f3 (rotated conditioning), not
++  global exploration.
++- H9: N6 (per-dimension step vector) should help exactly those rotated f4/f3 basins
++  because a scalar step is forced to retreat on every axis when only the stiff axes
++  fail. To be tested by f4's RI, not by the overall mean.
++- H10: M1 continuous reward helps only via controller behaviour; with a validated
++  0.98797 there is little headroom, so a null result is the likely outcome and would
++  NOT falsify "the DQN is a lever" -- it would only show the binary reward was not
++  the binding constraint late in a run.
++- H11: refactors that rename/move the hot loop (gen_23) measurably regress, so all
++  future patches should be additive edits confined to the polish function or to
++  reward/observation plumbing.
++
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+index dc470c9..38ac828 100644
+--- a/hada_ext_bbob_guide.md
++++ b/hada_ext_bbob_guide.md
+@@ -39,11 +39,28 @@ below are `recorded`, not guessed, unless a line says otherwise.
+   source first. If a recipe in section 3 is missing, restore it in this patch AND add
+   your one new mechanism in the same patch. "One new mechanism per generation on top of
+   a freshly reset baseline" is why the lineage stalled after gen_1.
+-- Recorded: the current `metabbo/ec_algorithm.py` is roughly the gen_4 shape -- it has
+-  R1 (restart), R2 (terminal budget reserve), R4 (direction-set polish) and L7
+-  (memetic triggers), but it does NOT have the gen_7 mechanism set (R5-R8 below).
+-  gen_7 is the best measured configuration on BOTH splits (train 0.9921, validate
+-  0.9687), so restoring R5-R8 is the highest-value action this generation.
++- **CORRECTION (generation 7, verified by viewing the container sources).** The
++  current `metabbo/ec_algorithm.py` in the container is NOT the gen_4 shape. It
++  already contains R1 (stagnation restart), R4/L7 (interleaved direction-set
++  memetic polish), R5 (SHADE current-to-pbest/1 + success history), R6 (bounded
++  external archive), R7 (L-SHADE population reduction) and the LARGE terminal
++  endgame (N1, 20-22% of `max_evals` reserved for the final polish).
++  `meta_learning.py` already has `obs_dim=6` (progress, rel_improve, gbest_f_norm,
++  stall_frac, gap_norm, pop_frac) with the tolerant loader. So **do NOT spend this
++  generation's budget re-adding R5-R8** -- they are present. Re-adding them is the
++  classic malformed patch that silently regresses the score.
++- Newly recorded this turn (container outputs, supersede the older numbers above):
++  `/hada/outputs/bbob_unconstrained_eval_validate/report.json` scored **0.9879833**
++  (multi-seed 0.98797 +- 0.0022 over seeds 42-46), and the matching train report
++  scored **0.9937**. Both are best-ever measured, far above gen_7's 0.9687/0.9921.
++  Interpretation (reasoning, not measured): the gain came from the LARGE terminal
++  endgame (N1 at 0.03-0.08 -> 0.20-0.22 of the budget) on top of R5-R8, i.e. the
++  bundle, not SHADE alone. A gen_23-style refactor into a separate `shade_core`
++  module scored only 0.9925 train, so refactors of the core are NOT free wins.
++- Consequence for this generation: treat the current source as the BEST MEASURED
++  CONFIGURATION. Verify it is present, keep it byte-for-byte where possible, and
++  add one small orthogonal mechanism on top. A patch that rewrites the core is a
++  regression risk, not an improvement.
+ 
+ ## 3. Restore recipes (only what is missing; apply verbatim-ish)
+ R1 Stagnation restart (present in the scored gen_1 run). Keep `stall`, reset it on a
+@@ -130,10 +147,28 @@ M-series (learning layer, still all untried): M1 continuous log-space reward
+    adds `dim/50`, `evals/max_evals`, diversity; M5 controller ablation to prove the
+    DQN is a lever. Keep the tolerant loader whenever obs_dim changes.
+ 
+-### 4c. Next-best single pick this generation
+-If R5-R8 are missing: restore them. If they are present: N1 (f16 endgame) is the
+-highest-value new mechanism, and pair it with one M-series change only if the patch
+-stays small enough to be verifiable by eye.
++### 4c. Next-best single pick this generation (updated)
++R5-R8 AND the large N1 endgame are ALREADY PRESENT and already scored 0.9879
++validate / 0.9937 train. Do not restore them again. Restore only if a source view
++shows one of them genuinely absent (that is a bug report, say so explicitly).
++The mandatory bundle for this generation is:
++  (search layer) N6 -- per-dimension step vector inside `_direction_set_polish`:
++    replace the single scalar `step` with `steps = np.full(n, 0.1)`, move each
++    coordinate with its own `steps[k]`, halve ONLY the dimensions that failed to
++    improve (`steps[k] *= 0.5` when the forward/backward probes for k both failed),
++    and stop when `steps.max() <= 1e-8`. The trial point is `y + steps[k]*u[k]`
++    component-wise, i.e. build `y_p = np.clip(y + steps[k]*u, 0.0, 1.0)` with the
++    per-coordinate step added along that direction only -- simplest correct form:
++    `y_p = y.copy(); y_p[k] += steps[k]` then clip, and keep the sign logic the same.
++    Targets the recorded f4 (0.9792) and f3 (0.9897) rotated/high-conditioning basins.
++  (learning layer) M1 -- continuous log-space reward instead of binary 1/0: in
++    `optimize()` where `improved` is computed, use
++    `reward = float(np.log1p(max(0.0, prev_gbest_f - gbest_f)))`, clipped to 1e-2..10,
++    and pass it to `store_reward` (the controller already accepts a float). The
++    binary reward is near-always 0 late in a run, so the DQN currently cannot tell
++    a 1e-6 gain from a 1e3 gain.
++Both edits are small and isolated; together they must stay under ~60 changed lines.
++Every per-dimension step change must stay inside the `budget`/`used` accounting.
+ ### 4d. Legacy queue from earlier generations (superseded by 4a/4b; kept for history)
+ L2 (now applied as gen_6) larger/earlier polish budget: give the local stage 20-30% of
+    `max_evals`, start `step = 0.05*(ub-lb)` instead of 0.1, start it after a restart
+diff --git a/task_agent.py b/task_agent.py
+index a39dfd8..7eb9fc0 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -56,17 +56,19 @@ algorithm after you finish. Make only changes you are confident compile, keep th
+ constructible signatures intact, and leave no debug output in `metabbo/`.
+ 
+ Step 0, before designing anything new: read `/hada/hada_ext_bbob_guide.md` and
+-`/hada/findings.md` (both short and authoritative), then VIEW the current sources.
+-`metabbo/` is reset to the plain baseline between generations, so a mechanism that
+-scored well earlier is often absent -- and the best measured configuration so far
+-(gen_7: train 0.9921, validate 0.9687) is the set R5-R8 (SHADE current-to-pbest/1
+-with success history + bounded archive + LPSR population reduction + 6-dim
+-observation). Check for it explicitly, both in `ec_algorithm.py` and in
+-`meta_learning.py` (`obs_dim`). If any of R5-R8 is missing, restoring it is the
+-highest-value action. Then add exactly ONE new mechanism from the guide's section
+-4b (N1-N6 or an M-series item), on top of the restore. Restoring without adding
+-something new, or adding something new into an already-restored baseline, are both
+-acceptable outcomes only if you say which is the case.
++`/hada/findings.md` (both short and authoritative), then VIEW the current sources
++in full. Crucially, **the current `ec_algorithm.py` / `meta_learning.py` in this
++container is the BEST MEASURED CONFIGURATION** (validate 0.9880, train 0.9937):
++it already has R1 stagnation restart, R4/L7 interleaved direction-set polish,
++R5 SHADE current-to-pbest/1 with success history, R6 bounded archive, R7 L-SHADE
++population reduction, the LARGE N1 terminal endgame (20-22% of budget), and the
++6-dim observation in `meta_learning.py`. Confirm this by viewing them. If it is
++all present, your job is NOT a restore: it is to add exactly ONE small mechanism
++on top, from the guide's section 4c bundle (this generation: N6 per-dimension
++step vector in `_direction_set_polish` + M1 log-space continuous reward).
++Do not rewrite the core loop, do not move code into new modules, and do not
++re-implement SHADE/archive/LPSR -- a wholesale refactor has already scored WORSE
++(0.9925 train). A patch is expected to change well under 80 lines.
+ 
+ If you change `obs_dim`, change it consistently in `meta_learning.py`
+ (`DiscreteDQNController.__init__`) AND in both observation dicts fed from
+@@ -93,12 +95,14 @@ Rules:
+    keys. `evaluate_problem` must keep handling both problem styles.
+ 6. Modify both layers over time; do not stay on one.
+ 
+-When the change is applied, reply with a `response` field that (a) states which
+-of R5-R8 were ALREADY present in the source and which you restored, (b) names the
+-ONE new mechanism you added by its guide id, and (c) names the problem you expect
+-it to help. Later generations use this for attribution, so be specific:
++When the change is applied, reply with a `response` field that (a) states what
++was ALREADY present in the source (the R5-R8 / N1 / obs_dim=6 set) and, if any of
++it was genuinely missing, what you restored and why, (b) names the ONE new
++mechanism you added by its guide id, (c) names the problem it should help, and
++(d) gives the approximate number of changed lines. Later generations use this
++for attribution, so be specific:
+ <json>
+-{{"response": "R5-R8 absent (obs_dim was 5, no SHADE/archive/LPSR) so I restored R5-R8; added N1 f16-targeted endgame with a 20% terminal polish from incumbent + 3 re-seeded neighbours; expects f16 validate RI to rise above 0.8422"}}
++{{"response": "All of R1/R4-L7/R5/R6/R7/N1 and obs_dim=6 were present, nothing restored. Added N6 per-dimension step vector in _direction_set_polish plus M1 log1p continuous reward; ~40 changed lines; expects f4/f3 validate RI to rise above 0.9792/0.9897"}}
+ </json>"""
+         new_msg_history = chat_with_agent(
+             instruction,

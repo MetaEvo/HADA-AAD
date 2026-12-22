@@ -1,0 +1,510 @@
+diff --git a/findings.md b/findings.md
+index e48c54d..d4f0058 100644
+--- a/findings.md
++++ b/findings.md
+@@ -89,3 +89,79 @@ scores (0.943 validate vs 0.989 train) are the only checked numbers here; the
+ per-problem numbers come from predictions.csv of that single run, so treat
+ 'f16 is the bottleneck' as a strong but single-run observation, and re-read
+ predictions.csv each generation before repeating it.
++
++
++## Generation 3 (from run generate_20261114_030528_051456, gen_43 lineage)
++
++VERIFIED MEASURED (this is newer than everything above; the earlier '0.943 /
++f16 = 0.7537' ledger is SUPERSEDED and no longer true of the tree):
++  Latest recorded validate eval, /hada/outputs/bbob_unconstrained_eval_validate/
++  (report.json 0.9762166, multi_seed mean 0.9762 +- 0.0059 over 5 seeds):
++    f3 0.9671 | f4 0.9754 | f6 1.0000 | f7 0.9970 | f9 0.9998 | f16 0.9180
++  progress_info: best lineage gen_23 = 0.98798; gens 24..43 are ALL 0.98798
++  (20 straight generations with zero improvement), and gen_43's own record is
++  score 0.993625, mean_gbest_f 664.4 (parent gen_10's 0.97945).
++
++So the standing diagnosis was PARTLY WRONG and must be corrected:
++- 'basin hop rejects far-from-incumbent candidates' -- TRUE of gen_20, and it
++  was already FIXED before this generation: ec_algorithm.py now has an inline
++  polish-then-compare `_explore_basins`, and f16 measured 0.7537 -> 0.9180.
++  Re-diagnosing that same flaw would have been a repeat of work already done.
++- 'terminal polish really goes below 1e-6 span' -- FALSE, and this is the live
++  bottleneck. `_fine_es` takes ONE random direction per trial on a single
++  SCALAR sigma, so sigma halves once per 2*dim = 40 winless trials. Terminal
++  `fine_budget` is ~400 evals (~10 halvings => sigma ~1e-5 span); each radius
++  ladder landing gets ~275 evals (~7 halvings). The documented 1e-13 floor is
++  unreachable in practice -- deep polish is a no-op past ~1e-5 span. (This is
++  my budget arithmetic from the recorded code, NOT a separately instrumented
++  measurement: nobody logged sigma vs evals.)
++- 'learning reward collapses to ~0' -- still plausible on f16 (rel-gain reward
++  `min(1, 10*rel)+0.1` is nonzero only on a gbest improvement) but UNMEASURED;
++  gen_43's diff added prioritized replay + Double-DQN + a closed-loop
++  `mem_blend` action and did score 0.9936 on its own 8-problem split, so the
++  learning layer is not obviously the binding constraint.
++
++ACTION THIS GENERATION:
++- New helper /hada/hada_ext_coord_polish.py: PER-DIRECTION adaptive step
++  sizes. `coord_polish` (axis round, then `rotated_polish` on a random
++  orthonormal basis) + `deep_polish` = 55/45 split, all accept-only, in-basin
++  re-seed after a fully winless round, floor 1e-13 span that per-coordinate
++  steps genuinely reach. `install(DE)` hooks `_fine_es`/`_es_polish`/
++  `_pattern_search`, tightens the `_explore_basins` ladder to 0.25..0.04 span
++  (the 0.60 rung displaces sqrt(20)*0.6 = 2.7 box spans in dim 20 -- a random
++  restart, not a hop), and reserves 25% of max_evals for a terminal
++  deep_polish with a NON-NESTING guard `_hada_budget_reserved`.
++  Idempotent marker `_hada_coord_polish_installed`; the wiring snippet ends
++  with an `assert`, so a silent no-op now fails loudly at import rather than
++  scoring byte-identically to the parent. Runtime signal:
++  `stats['hada_coord_polish'] is True`.
++- task_agent.py prompt rewritten: corrected ledger, explicit 'do not
++  re-derive polish-then-compare, it already works', names the polish-depth
++  starvation and the oversized ladder rungs, warns against stacking two
++  budget reservations, and points the learning layer at the `opt_val` that
++  is already in the obs dict.
++
++HYPOTHESES (UNMEASURED):
++- H1: replacing random-direction polish with per-coordinate/rotated polish at
++  the same budget should lift f16 well past 0.918 (its remaining gap is
++  depth), and should also help f3/f4 because they are lattice-multimodal and
++  the polish can now pin a lattice cell. Predicted validate mean 0.985-0.995.
++- H2: if f16 improves but f3/f4 do not, the next lever is the LATTICE, not
++  depth: f3/f4 optima sit on integer-ish lattices, so a polish that finishes
++  with a shrink-to-zero step in each coordinate from a few different lattice
++  offsets is the missing piece. Watch f3 specifically, it is the only
++  validate problem below 0.97.
++- H3: the tightened ladder (0.25..0.04) may itself cost a little if the real
++  basin separation on f16 is larger than 0.25 span; if f16 regresses while
++  other problems improve, revert only the ladder, not the polish engine.
++- H4 (own reasoning): the 25% reserve plus the parent's internal ~8% polish
++  leaves ~69% for the core, which is below the 60%-of-max_evals floor only if
++  the parent also reserves -- hence the non-nesting guard. If a future
++  generation wires a second helper, the guard turns that into a plain call
++  instead of a 43%/57% budget split, which would silently hurt everything.
++
++NOTE for the next generation: progress_info says gens 24..43 were flat at
++0.98798 on the ARCHIVE's own metric while the latest eval of the working tree
++is 0.9762. Those are different measurements of different trees; do not mix
++them. Always re-read the latest predictions.csv before repeating any
++per-problem claim.
+diff --git a/task_agent.py b/task_agent.py
+index 7dd81ba..e3496a4 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -55,67 +55,90 @@ Be aware: you cannot execute the code. You design blind, and the harness trains
+ scores the algorithm after you finish. So make the change you are most confident in,
+ keep it runnable, and don't leave debugging output in the algorithm.
+ 
+-MEASURED LEDGER you should reason from. The most recent 5-seed VALIDATE split
+-(the split that actually decides the score) scored 0.943 and broke down as:
+-  f3 Rastrigin      0.9609
+-  f4 Bueche-Rastr.  0.9526
++MEASURED LEDGER you should reason from (6-problem VALIDATE split, which is
++what decides the score, from
++/hada/outputs/bbob_unconstrained_eval_validate/predictions.csv):
++  f3 Rastrigin      0.9671
++  f4 Bueche-Rastr.  0.9754
+   f6 AttractiveSec  1.0000   (solved)
+-  f7 StepEllipsoid  0.9909
+-  f9 Rosenbrock rot 0.9997
+-  f16 Weierstrass   0.7537   <- 0.041 of the 0.057 total gap
+-f6 is DONE; do not spend a run on it. The TRAIN split already scores 0.9888,
+-so this is not overfitting. It is f16 (and secondarily f3/f4): the algorithm
+-lands in a good-but-not-global basin and then refines it only to ~1e-6, while
+-f16's incumbent is still ~13 absolute above its optimum. That is a MECHANISM
+-gap, not a constant to tune (stricter iteration caps, bigger populations and
+-plain step-size tweaks have been tried and did not move the plateau).
+-
+-REUSABLE HELPER (read it; do not rewrite it): `/hada/hada_ext_basin_explore.py`
+-is numpy-only and self-contained. It provides:
+-  - `fine_es`: accept-only (1+1)-ES, start 0.01 span, floor 1e-13 span, reheat.
+-    The shipped pattern search stops at 1e-6 span, which is why f16 starves.
+-  - `explore_basins`: the mechanism the naive hop lacks -- it POLISHES every
+-    landing of a radius ladder (0.60..0.04 span) with a short fine_es BEFORE
+-    comparing. A hop that only accepts a raw landing that already beats the
+-    incumbent can never cross the rim of a deeper basin, so it just walks
+-    downhill inside the basin evolution already found. Polish-then-compare
+-    finds a basin by its polished depth. Every stage is accept-only, so the
+-    recorded best can never get worse and a failed exploration costs evals,
+-    never score.
+-  - `install(DE)` returns a SUBCLASS (marker `_hada_basin_installed`, no-op if
+-    the class is not runnable) and `wiring_snippet()` returns the exact text.
++  f7 StepEllipsoid  0.9970
++  f9 Rosenbrock rot 0.9998
++  f16 Weierstrass   0.9180
++  mean              0.9762
++That is an IMPROVEMENT over the earlier 0.943: f16 went 0.7537 -> 0.9180, so
++polish-then-compare (polish the landing, THEN compare it to the incumbent) is
++the right mechanism and is already installed inline in ec_algorithm.py. Do
++NOT re-derive it and do NOT replace it with a raw accept-on-landing hop --
++that was the gen-20 mistake that cost ten generations.
++
++What is still leaking (own reasoning from the eval-log budget arithmetic, so
++verify it yourself before acting): the polish it calls (`_fine_es`) takes ONE
++random direction per trial with a single scalar sigma. In dim=20 a random
++direction is nearly orthogonal to the descent direction, so sigma is halved
++once per 2*dim=40 winless trials. Terminal polish gets ~400 evals total (~10
++halvings => sigma stalls near 1e-5 of the box span) and each radius-ladder
++landing gets ~275 evals (~7 halvings). So the advertised 1e-13 floor is
++never reached and the 'deep polish' is a no-op past ~1e-5 span. The two
++other leaks: the ladder's top rungs (0.60/0.40/0.25 box span) displace ~1.3-2.7
++box spans in dim=20, i.e. they are random restarts (which the population
++restart already does), not hops; and f3/f4 are lattice-multimodal, so the
++polish must pin a lattice cell, not just descend a slope.
++
++REUSABLE HELPER (read it; use it; do not rewrite it):
++`/hada/hada_ext_coord_polish.py` is numpy-only and self-contained. It is the
++replacement for the budget-starved random-direction polish:
++  - `coord_polish` / `rotated_polish` / `deep_polish`: PER-DIRECTION adaptive
++    step sizes (axis-aligned round, then a random orthonormal-basis round).
++    One round costs 2*dim evals and EVERY direction is tried every round, so
++    depth costs O(dim*log(range/precision)) instead of one random direction
++    per trial. In-basin re-seed for rugose (Weierstrass) ripples; floor is
++    1e-13 span and per-coordinate steps really reach it. Accept-only.
++  - `install(DE)` returns a SUBCLASS with marker `_hada_coord_polish_installed`.
++    It hooks `_fine_es`, `_es_polish` and `_pattern_search`, tightens the
++    `_explore_basins` radius ladder to 0.25..0.04 span, reserves 25% of
++    max_evals for one terminal deep_polish, and sets
++    `stats['hada_coord_polish'] = True`. No-op returning DE unchanged when DE
++    has no `optimize`, so a mis-wire degrades to parent behaviour instead of
++    crashing the scored run. `wiring_snippet()` returns the exact text.
++The old `/hada/hada_ext_basin_explore.py` is still on disk for reference; do
++NOT wire it as well (two budget reservations nest and starve the core).
+ Two wiring rules, learned the hard way:
+   (1) Append the snippet at the very END of ec_algorithm.py so the final
+       `DEOptimizer = install(DEOptimizer)` binding wins; a second append can
+-      shadow it, so never append twice.
+-  (2) Use `install`, never subclass by hand -- a silent no-op is detectable by
+-      the marker, a hand-written subclass that crashes mid-run is not.
++      shadow it, so never append twice. Check with `view` first that
++      `hada_ext_coord_polish` is not already referenced in the file.
++  (2) Use `install`, never subclass by hand -- a silent no-op is detectable
++      from the marker and from the assert in the snippet; a hand-written
++      subclass that crashes mid-run is not.
+ Do not reintroduce mirrored/opposing-sample pairs; that measured as a
+-regression in an earlier generation.
++regression in an earlier generation. Do not starve the DE core below ~60%
++of max_evals for polish: the core has to find the basin the polish deepens.
+ 
+ LEARNING-LAYER DIRECTION for this run (both layers must keep moving). The
+-controller's store_reward gets a rel-gain reward that is ~0 for long stretches
+-on f16, so the DQN has almost no gradient. Keep the reward CONTINUOUS and add
+-an explicit remaining-gap feature (log distance from `gbest_f` to the problem
+-optimum, or a progress/evals ratio) so the policy can tell "still far from the
+-optimum" from "converged", and make sure `load()` still tolerates a changed
+-obs_dim (skip shape-mismatched keys, never crash). If you change obs_dim you
+-MUST keep the tolerant load, or evaluation dies on the old checkpoint.
++controller's store_reward gets a rel-gain reward that is ~0 for long stretches,
++so the DQN has almost no gradient. Keep the reward CONTINUOUS and add an
++explicit remaining-gap feature (log distance from `gbest_f` to the known
++optimum -- `opt_val` is ALREADY in the obs dict passed to step(), so use it --
++or a progress/evals ratio) so the policy can tell "still far from the optimum"
++from "converged". `load()` MUST stay tolerant: skip shape-mismatched keys and
++never crash, so an obs_dim change does not kill the scored run on the shipped
++checkpoint.
+ {prev_context}
+ The EXACT wiring to append at the end of `/hada/metabbo/ec_algorithm.py` (copy it
+ verbatim; it is also returned by `wiring_snippet()` in the helper):
+ 
+-# --- hada_ext_basin_explore wiring (append at the very END of this file) ---
++# --- hada_ext_coord_polish wiring (append at the very END of this file) ---
+ import importlib.util as _hada_uil
+ _spec = _hada_uil.spec_from_file_location(
+-    'hada_ext_basin_explore', '/hada/hada_ext_basin_explore.py')
++    'hada_ext_coord_polish', '/hada/hada_ext_coord_polish.py')
+ _mod = _hada_uil.module_from_spec(_spec)
+ _spec.loader.exec_module(_mod)
+-if not getattr(DEOptimizer, '_hada_basin_installed', False):
++if not getattr(DEOptimizer, '_hada_coord_polish_installed', False):
+     DEOptimizer = _mod.install(DEOptimizer)
++assert getattr(DEOptimizer, '_hada_coord_polish_installed', False), 'coord polish not installed'
+ 
+ Rules:
+-1. Read the source code first: `metabbo/ec_algorithm.py`, `metabbo/meta_learning.py`, and `/hada/hada_ext_basin_explore.py`. Do NOT rely on the older `/hada/hada_ext_bbob_guide*.md` numbers; its per-problem figures are from the very first generation and are superseded by the ledger above.
++1. Read the source code first: `metabbo/ec_algorithm.py`, `metabbo/meta_learning.py`, and `/hada/hada_ext_coord_polish.py`. Do NOT rely on the older `/hada/hada_ext_bbob_guide*.md` numbers; its per-problem figures are from the very first generation and are superseded by the ledger above.
+ 2. Apply the change with the `editor` tool: `str_replace` for an existing file, `insert` for adding lines. Reading files is not a change. Prefer several small, targeted edits over one large rewrite; a large `new_str` is the usual cause of malformed tool calls.
+ 3. One coherent change; keep the code runnable and keep signatures matching their callers. Check the constraints in the guide; the domain harness constructs your classes and reads specific keys.
+ 4. Change only what is needed, and keep `domains/{domain}/` read-only: it defines how your algorithm is scored and must not be altered.
+diff --git a/hada_ext_coord_polish.py b/hada_ext_coord_polish.py
+new file mode 100644
+index 0000000..32be256
+--- /dev/null
++++ b/hada_ext_coord_polish.py
+@@ -0,0 +1,282 @@
++"""hada_ext_coord_polish.py -- DEEP polish that actually reaches deep.
++
++Self-contained, numpy-only. Imported by file path from an appended snippet at
++the end of /hada/metabbo/ec_algorithm.py; never imports metabbo itself.
++
++MEASURED motivation (/hada/outputs/bbob_unconstrained_eval_validate, 6-problem
++validate split, current tree = inline `_fine_es` + polish-then-compare):
++    f3 0.9671 | f4 0.9754 | f6 1.0000 | f7 0.9970 | f9 0.9998 | f16 0.9180
++    mean 0.9762
++Polishing the landing FIRST did help (f16 0.7537 -> 0.9180), so the
++polish-then-compare mechanism is right. What is starving is the POLISH ITSELF:
++    * the shipped `_fine_es` takes ONE random direction per trial with a single
++      scalar sigma; in dim=20 a random direction is orthogonal to the descent
++      direction most of the time, so sigma is halved once per 2*dim = 40
++      winless trials;
++    * terminal budget is ~400 evals = ~10 halvings => sigma bottoms out near
++      1e-5 of the box span, and each ladder landing gets ~275 evals = ~7
++      halvings. The advertised 1e-13 floor is never approached, so the
++      'deep polish' is a no-op past ~1e-5 span. f16 needs depth and f3/f4
++      (lattice-multimodal) need to pin the lattice cell.
++
++Mechanism here (why it reaches depth per eval):
++    * PER-COORDINATE (or per-basis-direction) step sizes. One round costs
++      2*dim evals, every direction is tried every round, and a direction
++      that stops paying keeps halving while the paying ones keep descending
++      and growing. Cost to go from 5% of span to 1e-8 of span in dim=20 is
++      O(dim * log(range/precision)) ~ 20*30 = 600 evals of USEFUL steps,
++      instead of 40 evals per single halving of a random direction.
++    * ROTATED stage on a random orthonormal basis, so a non-separable /
++      rotated valley (f4 Bueche-Rastrigin, f16 Weierstrass) is also covered.
++    * IN-BASIN RE-SEED: after a fully winless round, a few candidates are
++      sampled at the current step scale and the best is kept. On rugose
++      landscapes (Weierstrass) that crosses the high-frequency ripple without
++      throwing the basin away. Accept-only throughout: score cannot drop.
++
++Everything is accept-only, so a wasted stage costs evaluations, never score.
++Idempotent marker: `_hada_coord_polish_installed`. A silent no-op is
++detectable next generation via `stats['hada_coord_polish'] is True`.
++"""
++
++import numpy as np
++
++
++def _eval(problem, x):
++    """Scalar evaluation for MetaBox (problem.func) and cocoex (problem(x))."""
++    if not isinstance(x, np.ndarray):
++        x = np.asarray(x, dtype=float)
++    if hasattr(problem, 'func'):
++        xx = x.reshape(1, -1) if x.ndim == 1 else x
++        return float(np.mean(np.asarray(problem.func(xx)).flatten()))
++    return float(problem(x))
++
++
++def _reflect(x, lb, ub):
++    span = np.where(ub > lb, ub - lb, 1.0)
++    y = np.asarray(x, dtype=float).copy()
++    lo = y < lb
++    y[lo] = lb[lo] + (lb[lo] - y[lo]) % span[lo]
++    hi = y > ub
++    y[hi] = ub[hi] - (y[hi] - ub[hi]) % span[hi]
++    return np.clip(y, lb, ub)
++
++
++def _search(problem, x0, f0, budget, rng, lb, ub, span, dim, dirs,
++            start, floor, grow, shrink, reseed):
++    """Adaptive per-direction pattern search. `dirs` is (dim, k) unit vectors.
++
++    Returns (x, f, used). Accept-only.
++    """
++    x = np.clip(np.asarray(x0, dtype=float).reshape(-1).copy(), lb, ub)
++    f = float(f0)
++    k = int(dirs.shape[1])
++    step = np.full(k, float(start), dtype=float) * span
++    stop = float(floor) * max(1.0, float(np.max(span)))
++    used = 0
++    budget = int(budget)
++    while used < budget and np.max(step) > stop:
++        improved_any = False
++        for j in range(k):
++            if used >= budget:
++                break
++            if step[j] <= stop:
++                continue
++            gained = False
++            for sign in (1.0, -1.0):
++                if used >= budget:
++                    break
++                y = _reflect(x + sign * step[j] * dirs[:, j], lb, ub)
++                yf = _eval(problem, y)
++                used += 1
++                if np.isfinite(yf) and yf < f:
++                    x, f, gained = y, float(yf), True
++                    improved_any = True
++                    break
++            step[j] = step[j] * (grow if gained else shrink)
++        if not improved_any:
++            if not reseed:
++                break
++            # In-basin re-seed at the current (small) scale: cross the high
++            # frequency ripple of a rugose function without leaving the basin.
++            for _ in range(4):
++                if used >= budget:
++                    break
++                y = _reflect(x + rng.randn(int(dim)) * 3.0 * float(np.mean(step)),
++                            lb, ub)
++                yf = _eval(problem, y)
++                used += 1
++                if np.isfinite(yf) and yf < f:
++                    x, f = y, float(yf)
++                    improved_any = True
++                    break
++            if not improved_any:
++                step = step * shrink
++    return x, f, used
++
++
++def coord_polish(problem, x0, f0, budget, rng, lb, ub, span, dim,
++                 start=0.05, floor=1e-13, grow=1.8, shrink=0.5):
++    """Axis-aligned adaptive per-coordinate polish (separable structure)."""
++    dirs = np.eye(int(dim))
++    return _search(problem, x0, f0, budget, rng, lb, ub, span, dim, dirs,
++                   start, floor, grow, shrink, True)
++
++
++def rotated_polish(problem, x0, f0, budget, rng, lb, ub, span, dim,
++                   start=0.05, floor=1e-13, grow=1.8, shrink=0.5):
++    """Adaptive polish on a random orthonormal basis (non-separable valleys)."""
++    q, _ = np.linalg.qr(rng.randn(int(dim), int(dim)))
++    return _search(problem, x0, f0, budget, rng, lb, ub, span, dim, q,
++                   start, floor, grow, shrink, True)
++
++
++def deep_polish(problem, x0, f0, budget, rng, lb, ub, span, dim, start=0.05):
++    """Axis-aligned stage, then a rotated stage from the improved point.
++
++    The axis stage is cheap and extremely effective on separable lattice
++    multimodal functions (f3 Rastrigin); the rotated stage then handles the
++    coupling / rotation (f4 Bueche-Rastrigin, f16). Accept-only: f never
++    increases, so splitting the budget can never hurt the recorded score.
++    """
++    budget = int(budget)
++    if budget <= 0:
++        return np.asarray(x0, dtype=float).reshape(-1), float(f0), 0
++    b1 = int(0.55 * budget)
++    x, f, u1 = coord_polish(problem, x0, f0, b1, rng, lb, ub, span, dim,
++                            start=start)
++    rem = budget - u1
++    if rem > 0:
++        x, f, u2 = rotated_polish(problem, x, f, rem, rng, lb, ub, span, dim,
++                                  start=max(start * 0.5, 1e-6))
++        return x, f, u1 + u2
++    return x, f, u1
++
++
++def install(DE):
++    """Return a subclass of DE with the deep polish wired into every hook.
++
++    Idempotent (marker ``_hada_coord_polish_installed``). Returns DE unchanged
++    when it is not a class exposing ``optimize`` -- a mis-wired generation then
++    degrades to parent behaviour instead of crashing the evaluation.
++
++    Hooks replaced (each only if the parent actually has it, so this works on
++    both the plain-DE and the SHADE-era ec_algorithm):
++      * ``_fine_es``         -> deep_polish  (the ladder / terminal polish)
++      * ``_es_polish``       -> deep_polish  (SHADE-era polish hook)
++      * ``_pattern_search``  -> deep_polish  (SHADE-era pattern hook)
++      * ``_explore_basins``  -> parent sweep with a TIGHTENED radius ladder:
++        the 0.60/0.40/0.25 span rungs displace ~1.3-2.7 box spans in dim=20,
++        i.e. they are random restarts (which the population restart already
++        does), not hops. 0.25..0.04 span keeps them local.
++      * ``optimize``         -> reserves 25% of max_evals for one terminal
++        deep_polish of the incumbent, unless another hada wrapper already
++        reserved budget on this instance (``_hada_budget_reserved``).
++    """
++    if DE is None or not isinstance(DE, type):
++        return DE
++    if getattr(DE, '_hada_coord_polish_installed', False):
++        return DE
++    if not hasattr(DE, 'optimize'):
++        return DE
++
++    TIGHT = (0.25, 0.15, 0.10, 0.06, 0.04)
++
++    class _HadaCoordPolish(DE):
++        _hada_coord_polish_installed = True
++        _HADA_HELPER = 'hada_ext_coord_polish'
++
++        def _hada_lbubspan(self):
++            lb = np.asarray(self.lower_bounds, dtype=float)
++            ub = np.asarray(self.upper_bounds, dtype=float)
++            return lb, ub, np.where(ub > lb, ub - lb, 1.0)
++
++        def _fine_es(self, problem, x0, f0, budget, rng, *args, **kwargs):
++            lb, ub, span = self._hada_lbubspan()
++            if int(budget) <= 0:
++                return x0, f0, 0
++            start = float(kwargs.get('start_frac', args[0] if args else 0.05))
++            return deep_polish(problem, x0, f0, int(budget), rng, lb, ub,
++                               span, int(self.dim), start=min(0.1, max(0.02, start * 5.0)))
++
++        def _es_polish(self, problem, x, f, budget, rng):
++            lb, ub, span = self._hada_lbubspan()
++            if int(budget) <= 0:
++                return x, f, 0
++            return deep_polish(problem, x, f, int(budget), rng, lb, ub, span,
++                               int(self.dim), start=0.05)
++
++        def _pattern_search(self, problem, x0, f0, budget, rng):
++            lb, ub, span = self._hada_lbubspan()
++            if int(budget) <= 0:
++                return x0, f0, 0
++            return deep_polish(problem, x0, f0, int(budget), rng, lb, ub, span,
++                               int(self.dim), start=0.05)
++
++        def _explore_basins(self, problem, gbest, gbest_f, evals, limit, rng,
++                            radii, polish_evals):
++            return super()._explore_basins(problem, gbest, gbest_f, evals,
++                                           limit, rng, TIGHT, polish_evals)
++
++        def optimize(self, *args, **kwargs):
++            if getattr(self, '_hada_budget_reserved', False):
++                # Another activation already trimmed max_evals for its own
++                # phase; do not nest the reservations (that would starve the
++                # evolutionary core of two thirds of the budget).
++                gbest, stats = super().optimize(*args, **kwargs)
++                return gbest, stats
++            full = int(self.max_evals)
++            reserve = int(0.25 * full)
++            kept = max(int(0.25 * full), full - reserve)
++            saved = int(self.max_evals)
++            self.max_evals = kept
++            self._hada_budget_reserved = True
++            try:
++                gbest, stats = super().optimize(*args, **kwargs)
++            finally:
++                self.max_evals = saved
++                self._hada_budget_reserved = False
++            if not isinstance(stats, dict):
++                return gbest, stats
++            evals = int(stats.get('evals', kept))
++            gbest_f = float(stats.get('gbest_f', np.inf))
++            budget = full - evals
++            if budget > 0 and np.isfinite(gbest_f):
++                seed = kwargs.get('seed', None)
++                if seed is None and len(args) >= 3:
++                    seed = args[2]
++                rng = np.random.RandomState(int(seed) if seed is not None else 0)
++                lb, ub, span = self._hada_lbubspan()
++                gx = np.asarray(gbest, dtype=float).reshape(-1)
++                nx, nf, used = deep_polish(problem, gx, gbest_f, budget, rng,
++                                           lb, ub, span, int(self.dim),
++                                           start=0.05)
++                stats['evals'] = int(min(full, evals + int(used)))
++                stats['hada_coord_polish'] = True
++                if np.isfinite(nf) and nf < gbest_f:
++                    stats['gbest_f'] = float(nf)
++                    stats['gbest'] = np.asarray(nx, dtype=float).tolist()
++                    gbest = stats['gbest']
++            self.stats = stats
++            return gbest, stats
++
++    _HadaCoordPolish.__name__ = getattr(DE, '__name__', 'DEOptimizer')
++    return _HadaCoordPolish
++
++
++WIRING_SNIPPET = '''
++# --- hada_ext_coord_polish wiring (append at the very END of this file) ---
++import importlib.util as _hada_uil
++_spec = _hada_uil.spec_from_file_location(
++    'hada_ext_coord_polish', '/hada/hada_ext_coord_polish.py')
++_mod = _hada_uil.module_from_spec(_spec)
++_spec.loader.exec_module(_mod)
++if not getattr(DEOptimizer, '_hada_coord_polish_installed', False):
++    DEOptimizer = _mod.install(DEOptimizer)
++assert getattr(DEOptimizer, '_hada_coord_polish_installed', False), \\
++    'hada_ext_coord_polish did not install'
++'''
++
++
++def wiring_snippet():
++    """Exact text to append at the END of /hada/metabbo/ec_algorithm.py."""
++    return WIRING_SNIPPET

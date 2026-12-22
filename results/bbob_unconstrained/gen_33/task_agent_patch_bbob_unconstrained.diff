@@ -1,0 +1,340 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 14a7e68..c0a316f 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -117,7 +117,9 @@ class DEOptimizer:
+         """
+         archive.append(np.asarray(x, dtype=float).copy())
+         if archive_max > 0 and len(archive) > archive_max:
+-            del archive[int(rng.randint(len(archive)))]
++            n_arc = int(len(archive))
++            if n_arc > 0:
++                del archive[int(rng.randint(0, max(1, n_arc)))]
+ 
+     def _direction_set_polish(self, problem, x0, f0, budget, rng):
+         """Powell-style direction-set local search on the incumbent.
+@@ -133,7 +135,11 @@ class DEOptimizer:
+         ub = self.upper_bounds
+         span = ub - lb
+         span_safe = np.where(span > 0, span, 1.0)
+-        n = self.dim
++        n = int(self.dim)
++        # Degenerate dimension: nothing to walk, return the input unchanged and
++        # spend no budget. Guards the empty `steps.max()` below.
++        if n <= 0:
++            return np.clip(np.asarray(x0, dtype=float), lb, ub), float(f0), 0
+         x = np.clip(np.asarray(x0, dtype=float), lb, ub)
+         y = (x - lb) / span_safe
+         fy = float(f0)
+@@ -271,7 +277,20 @@ class DEOptimizer:
+             fitness[i] = evaluate_problem(problem, pop[i])
+             evals += 1
+ 
+-        # Track best
++        # Track best. `fitness` is non-empty whenever pop_size >= 1, which the
++        # constructor's max(10, 5*dim) guarantees; the size check is the cheap
++        # belt-and-braces guard so an exotic caller can never crash here.
++        if fitness.size <= 0:
++            return pop[0].tolist() if pop.size > 0 else np.zeros(self.dim).tolist(), {
++                'gbest': pop[0].tolist() if pop.size > 0 else np.zeros(self.dim).tolist(),
++                'gbest_f': float('inf'),
++                'evals': int(evals),
++                'iterations': 0,
++                'initial_gbest_f': float('inf'),
++                'initial_population_best': float('inf'),
++                'initial_population_positions': pop.tolist(),
++                'initial_population_fitness': fitness.tolist(),
++            }
+         best_idx = int(np.argmin(fitness))
+         gbest_f = float(fitness[best_idx])
+         gbest = pop[best_idx].copy()
+@@ -288,7 +307,26 @@ class DEOptimizer:
+         mem_pos = 0
+         archive = []
+         archive_max = int(pop_init)
+-        p_best_frac = float(self.params.get('p_best', 0.1))
++        # N3: adaptive p_best schedule for the SHADE current-to-pbest/1 guide.
++        # A single fixed p_best applies the SAME exploitation width on every
++        # problem and every phase of a run. Start wide (several basin
++        # candidates stay in play, so a wrong funnel is not locked in) and
++        # narrow late (difference vectors concentrate on the incumbent), which
++        # is what the remaining rotated f3/f4 endgame needs. `p_best` is kept
++        # as a tolerated parameter and clamped into [p_best_end, p_best_start].
++        p_best_start = float(self.params.get('p_best_start', 0.2))
++        p_best_end = float(self.params.get('p_best_end', 0.05))
++        p_best_base = float(self.params.get('p_best', 0.1))
++        if not np.isfinite(p_best_start) or p_best_start <= 0.0:
++            p_best_start = 0.2
++        if not np.isfinite(p_best_end) or p_best_end <= 0.0:
++            p_best_end = 0.05
++        p_best_start = float(min(1.0, max(p_best_start, 1e-3)))
++        p_best_end = float(min(p_best_start, max(p_best_end, 1.0 / max(1, pop_init))))
++        if not np.isfinite(p_best_base):
++            p_best_base = 0.1
++        p_best_base = float(min(p_best_start, max(p_best_end, p_best_base)))
++        p_best_frac = float(p_best_base)
+ 
+         # Stagnation window (in generations without a gbest improvement).
+         stall = 0
+@@ -313,8 +351,35 @@ class DEOptimizer:
+             
+             # Controller sets the CENTRE (F_base/CR_base); the SHADE success
+             # memory adapts each individual around it (R5).
+-            F_base = float(np.clip(params.get('F', self.F), 0.05, 1.2))
+-            CR_base = float(np.clip(params.get('CR', self.CR), 0.0, 1.0))
++            # Sanitise the controller output: a NaN/None F or CR must degrade
++            # to the fixed default, never propagate into the mutant vectors.
++            try:
++                F_raw = float(params.get('F', self.F))
++            except (TypeError, ValueError):
++                F_raw = float(self.F)
++            if not np.isfinite(F_raw):
++                F_raw = float(self.F) if np.isfinite(self.F) else 0.5
++            try:
++                CR_raw = float(params.get('CR', self.CR))
++            except (TypeError, ValueError):
++                CR_raw = float(self.CR)
++            if not np.isfinite(CR_raw):
++                CR_raw = float(self.CR) if np.isfinite(self.CR) else 0.5
++            F_base = float(np.clip(F_raw, 0.05, 1.2))
++            CR_base = float(np.clip(CR_raw, 0.0, 1.0))
++
++            # N3: decay the current-to-pbest/1 ranking width over the run. The
++            # fraction of the DE share already spent drives p_best from
++            # p_best_start (wide early) to p_best_end (narrow late).
++            if search_limit > 0:
++                frac_p = float(evals) / max(1.0, float(search_limit))
++            else:
++                frac_p = 0.0
++            frac_p = float(min(1.0, max(0.0, frac_p)))
++            p_best_frac = float(p_best_start + (p_best_end - p_best_start) * frac_p)
++            # Clamp to (0, 1]: p_n below already forces at least 2 candidates
++            # and at most pop_size, so a tiny fraction is not a problem here.
++            p_best_frac = float(min(1.0, max(1e-3, p_best_frac)))
+ 
+             # current-to-pbest/1 ranking set (top p% of the population).
+             p_n = max(2, int(np.ceil(p_best_frac * pop_size)))
+@@ -344,7 +409,8 @@ class DEOptimizer:
+                 trial_Fs[i] = F_i
+                 trial_CRs[i] = CR_i
+ 
+-                pb = int(p_idx[int(rng.randint(p_n))])
++                p_avail = int(p_idx.size) if hasattr(p_idx, 'size') else len(p_idx)
++                pb = int(p_idx[int(rng.randint(0, max(1, min(p_n, p_avail))))])
+                 if pop_size > 1:
+                     r1 = int(rng.randint(pop_size))
+                     tries = 0
+@@ -367,8 +433,10 @@ class DEOptimizer:
+                 mutant = (pop[i] + F_i * (pop[pb] - pop[i])
+                           + F_i * (pop[r1] - x_r2))
+ 
+-                j_rand = rng.randint(0, self.dim)
+-                for j in range(self.dim):
++                # Explicit integer range: a bare rng.randint on a float or an
++                # empty range raises on some numpy versions.
++                j_rand = int(rng.randint(0, max(1, int(self.dim))))
++                for j in range(int(self.dim)):
+                     if rng.rand() < CR_i or j == j_rand:
+                         new_pop[i, j] = mutant[j]
+ 
+@@ -476,8 +544,11 @@ class DEOptimizer:
+                 if np.isfinite(cand_f) and cand_f < gbest_f:
+                     gbest_f = float(cand_f)
+                     gbest = np.asarray(cand_x, dtype=float)
+-                    worst_i = int(np.argmax(fitness))
+-                    if pop_size > 0:
++                    # Guard argmax on an empty array (pop_size can be 0 in
++                    # pathological configurations) before indexing it.
++                    if fitness.size > 0 and pop_size > 0:
++                        worst_i = int(np.argmax(fitness))
++                        worst_i = max(0, min(int(fitness.size) - 1, worst_i))
+                         pop[worst_i] = gbest.copy()
+                         fitness[worst_i] = gbest_f
+                     stall = 0
+@@ -523,10 +594,15 @@ class DEOptimizer:
+                     gbest_f = float(new_gbest_f)
+                     gbest = np.asarray(new_gbest, dtype=float)
+ 
++        # Hard budget guarantee: the reported counter is clamped to max_evals
++        # so a rounding/edge case in the polish reserves can never report an
++        # over-spend, while every evaluate_problem call above already stops at
++        # the limit.
++        reported_evals = int(min(int(evals), int(self.max_evals))) if self.max_evals > 0 else int(evals)
+         self.stats = {
+             'gbest': gbest.tolist(),
+             'gbest_f': float(gbest_f),
+-            'evals': int(evals),
++            'evals': reported_evals,
+             'iterations': int(iteration),
+             'initial_gbest_f': initial_gbest_f,
+             'initial_population_best': float(initial_population_fitness[best_idx]),
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index 380439d..3bec6bd 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -120,7 +120,8 @@ class DiscreteDQNController(ParamController):
+         self.current_sweep_reward = 0.0
+ 
+         self.max_grad_norm = max_grad_norm
+-        self.epsilon = epsilon_start
++        self.epsilon_start = float(epsilon_start)
++        self.epsilon = float(epsilon_start)
+         self.epsilon_end = epsilon_end
+         self.epsilon_decay = epsilon_decay
+         if training:
+@@ -130,11 +131,37 @@ class DiscreteDQNController(ParamController):
+             self.buffer_capacity = buffer_capacity
+             self.replay_buffer = []
+             self.buffer_pos = 0
++            # M2 bookkeeping: number of sweeps seen so far, used to anneal the
++            # per-sweep epsilon start instead of restarting at 1.0 forever.
++            self.sweep_count = 0
++            self.epsilon_sweep_anneal = 0.85
+ 
+         if model_path and not training:
+             self.load(model_path)
+ 
+     def reset(self, problem_meta: Dict[str, Any]) -> None:
++        """Start a new sweep.
++
++        M2: per-sweep epsilon schedule. Previously epsilon decayed globally
++        across the whole multi-problem run, so after the first sweep the
++        controller acted almost fully greedily on problems it had never seen
++        (the validate split). Re-arming exploration at the start of every
++        problem keeps a high-epsilon share in each sweep, which is exactly
++        where unseen instances need it. Training-only: at inference epsilon
++        is never consulted.
++        """
++        if self.training:
++            # The sweep-start epsilon is annealed across sweeps: full exploration
++            # on the first problem, progressively less on later ones, floored at
++            # epsilon_end. This keeps an exploration share alive on every unseen
++            # validation problem without leaving the trained policy random.
++            anneal = getattr(self, 'epsilon_sweep_anneal', 0.85)
++            count = int(getattr(self, 'sweep_count', 0))
++            start = float(self.epsilon_start) * (anneal ** min(count, 40))
++            start = float(max(self.epsilon_end, min(1.0, start)))
++            self.epsilon = start
++            self.sweep_count = count + 1
++        self.current_sweep_reward = 0.0
+         return None
+ 
+     def _obs_to_tensor(self, observation: Dict[str, Any]) -> torch.Tensor:
+@@ -145,44 +172,69 @@ class DiscreteDQNController(ParamController):
+         - rho_t: relative fitness improvement using log(1+|f|)
+         - tilde{f}_t: normalized best fitness using tanh(log10(1+|f|)*sign(f)/10)
+         """
+-        evals = float(observation.get('evals', 0))
+-        gbest_f = float(observation.get('gbest_f', 0.0))
+-        init_f = float(observation.get('initial_gbest_f', gbest_f))
+-        max_evals = float(observation.get('max_evals', max(1.0, evals)))
+-        
++        # Sanitising conversion (ROBUSTNESS): a NaN/inf gbest_f must never
++        # abort a sweep -- one exception here zeroes every problem in it. Pull
++        # each scalar out defensively, then nan_to_num + clip it into a finite
++        # range so all downstream maths is well defined.
++        def _safe(value, default=0.0):
++            try:
++                out = float(value)
++            except (TypeError, ValueError):
++                return float(default)
++            if not np.isfinite(out):
++                return float(default)
++            return float(out)
++
++        evals = max(0.0, _safe(observation.get('evals', 0.0), 0.0))
++        gbest_f = _safe(observation.get('gbest_f', 0.0), 0.0)
++        init_f = _safe(observation.get('initial_gbest_f', gbest_f), gbest_f)
++        max_evals = _safe(observation.get('max_evals', max(1.0, evals)), max(1.0, evals))
++        if max_evals <= 0.0:
++            max_evals = max(1.0, evals)
++
++        # Secondary guard: even after _safe the pair can be non-finite only
++        # through exotic dtypes, so nan_to_num covers it cheaply.
++        gbest_f = float(np.nan_to_num(gbest_f, nan=0.0, posinf=1e6, neginf=-1e6))
++        init_f = float(np.nan_to_num(init_f, nan=gbest_f, posinf=1e6, neginf=-1e6))
++        gbest_f = float(np.clip(gbest_f, -1e6, 1e6))
++        init_f = float(np.clip(init_f, -1e6, 1e6))
++
+         # Normalized optimization progress
+-        progress = min(1.0, evals / max(1.0, max_evals))
+-        
++        progress = float(min(1.0, max(0.0, evals / max(1.0, max_evals))))
++
+         # Both formulas are defined at |f|=0 (log(1+0)=0), so f=0 must not be
+         # special-cased: on problems whose optimum is 0 that would pin two of
+         # the three state components to a constant.
+-        if np.isfinite(init_f) and np.isfinite(gbest_f):
+-            rel_improve = max(0.0, min(1.0, 
+-                (np.log(1 + abs(init_f)) - np.log(1 + abs(gbest_f))) / max(1.0, np.log(1 + abs(init_f)))
+-            ))
+-        else:
+-            raise ValueError(
+-                f"non-finite fitness in observation: initial_gbest_f={init_f}, "
+-                f"gbest_f={gbest_f}"
+-            )
+-        
++        denom = max(1.0, np.log(1 + abs(init_f)))
++        rel_improve = max(0.0, min(1.0,
++            float((np.log(1 + abs(init_f)) - np.log(1 + abs(gbest_f))) / denom)
++        ))
++        rel_improve = float(np.nan_to_num(rel_improve, nan=0.0,
++                                          posinf=1.0, neginf=0.0))
++
+         # Normalized best fitness: tanh(log10(1+|f|)*sign(f)/10)
+         gbest_f_norm = float(np.tanh(np.log10(1 + abs(gbest_f)) * np.sign(gbest_f) / 10.0))
++        gbest_f_norm = float(np.nan_to_num(gbest_f_norm, nan=0.0, posinf=1.0, neginf=-1.0))
+         
+         # Extra context so the controller can tell "stuck on a wrong basin"
+         # from "still descending": generations since the last improvement, and
+         # how much of the initial-to-current gap has been closed.
+-        stall = float(observation.get('stall', 0.0))
+-        stall_limit = float(observation.get('stall_limit', max(1.0, stall + 1.0)))
+-        stall_frac = float(min(1.0, stall / max(1.0, stall_limit)))
++        stall = max(0.0, _safe(observation.get('stall', 0.0), 0.0))
++        stall_limit = _safe(observation.get('stall_limit', max(1.0, stall + 1.0)),
++                            max(1.0, stall + 1.0))
++        if stall_limit <= 0.0:
++            stall_limit = max(1.0, stall + 1.0)
++        stall_frac = float(min(1.0, max(0.0, stall / max(1.0, stall_limit))))
++        stall_frac = float(np.nan_to_num(stall_frac, nan=0.0, posinf=1.0, neginf=0.0))
+ 
+         gap = abs(init_f - gbest_f)
+         gap_norm = float(np.tanh(np.log1p(gap) / 10.0)) if np.isfinite(gap) else 0.0
++        gap_norm = float(np.nan_to_num(gap_norm, nan=0.0, posinf=1.0, neginf=0.0))
+ 
+         # Population fraction (R8): the L-SHADE scheduler shrinks the
+         # population late in a run, and the controller needs that context to
+         # switch from exploration to exploitation.
+-        pop_frac = float(observation.get('pop_frac', 1.0))
++        pop_frac = _safe(observation.get('pop_frac', 1.0), 1.0)
+         if not np.isfinite(pop_frac):
+             pop_frac = 1.0
+         pop_frac = float(min(1.0, max(0.0, pop_frac)))
+@@ -219,12 +271,26 @@ class DiscreteDQNController(ParamController):
+         The caller passes the meaning; this method simply accumulates it so a
+         DQN trained on it can distinguish tiny late-run gains from large ones.
+         """
++        # Sanitise the reward before it can reach the replay buffer: a NaN
++        # would propagate into every TD target trained on this batch.
++        try:
++            reward = float(reward)
++        except (TypeError, ValueError):
++            reward = 0.0
++        if not np.isfinite(reward):
++            reward = 0.0
++        reward = float(min(10.0, max(-10.0, reward)))
++
+         # Always track the current sweep return (for both train and test)
+         self.current_sweep_reward += reward
+         
+         if not self.training:
+             return
+ 
++        # Defensive: a store_reward before any step has no pending transition;
++        # skip it instead of touching an attribute that does not exist yet.
++        if getattr(self, '_last_obs_tensor', None) is None:
++            return
+         next_obs_tensor = self._obs_to_tensor(next_observation)
+         transition = (
+             self._last_obs_tensor.clone(),

@@ -1,0 +1,184 @@
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+index cde6744..b3df645 100644
+--- a/hada_ext_bbob_guide.md
++++ b/hada_ext_bbob_guide.md
+@@ -24,22 +24,51 @@ mechanisms. It is a guide, not a law: you may test alternatives.
+ | initial validate | 0.672 | 0.689 | 0.887 | 0.970 | 0.977 | 0.983 | 0.8632 |
+ | gen_1 validate | 0.8367 | 1.0000 | 0.9798 | 0.9897 | 0.9828 | 0.9988 | 0.9646 |
+ | gen_2 validate | 0.7737 | 1.0000 | 0.9883 | 0.9847 | 0.9904 | 0.9993 | 0.9561 |
++| gen_38 validate (5-seed)* | 0.8374 | 0.9976 | 0.9998 | 0.9702 | 0.9764 | 1.0000 | 0.9636 |
++| gen_37 validate (5-seed)* | 0.8066 | 0.9947 | 0.9993 | 0.9649 | 0.9668 | 0.9999 | 0.9554 |
++| gen_42 validate (5-seed)* | 0.6531 | 0.9914 | 0.9996 | 0.9747 | 0.9719 | 1.0000 | 0.9318 |
+ 
+-Reading: gen_1 (stagnation restart + coordinate pattern search + 5-feature obs)
+-raised the mean by +0.10. gen_2 re-applied roughly the same mechanisms and came
+-out 0.0085 LOWER, entirely because f16 dropped 0.8367 -> 0.7737. Both gens used
+-the SAME f16 instance set, so this is a real difference, not a different split.
+-Hypothesis: f16 (Weierstrass, narrow rugged basin, initial gap only ~35-40 units)
+-is sensitive to how the Endgame budget is spent; a coordinate-axis pattern search
+-gets stuck on its ridges and can even displace a good incumbent. Everything else
+-is at or near 1.0.
++*Rows marked `5-seed` decode the eval log's `Problem 0..5` columns as f3,f4,f6, f7,f9,f16 (reasoned, not printed). The eval also emits a single-seed `report.json` (gen_42=0.9906, gen_38=0.9906 on 8 train problems); the 5-seed log is the validation number that actually counts, so treat it as authoritative and the single-seed train number as an optimistic upper bound.
+ 
+-=> The single remaining bottleneck is f16. f3/f6/f7/f9 are essentially saturated.
++Reading (reasoned from the tables, f16 column is the lever):
++- The mean moves almost exactly with f16. Best recorded f16 is 0.837 (gen_1,
++  gen_38). Every time f16 drops, the mean drops with it (0.9646 / 0.9636 top;
++  0.7737 / 0.9554 mid; 0.6531 / 0.9318 worst).
++- gen_42 (CMA-ES terminal polish) is the cleanest negative result: replacing
++  the coordinate/pattern endgame with a full-covariance CMA-ES polishing from
++  the incumbent DROPPED f16 to 0.6531 and cost ~0.032 mean vs gen_38. Treat
++  this as evidence, not certainty: CMA-ES from a single incumbent with ~600
++  evals spent its budget rebuilding a covariance instead of climbing, and the
++  polish is accept-only so it can only add gains, never lose — unless the CMA
++  path consumed budget the DE phase needed. Either way, "big fancy polish"
++  is NOT the lever.
++- gen_38 (BIPOP restart topology + p_best action + mid polish) hit the best
++  f16 (0.8374) tied with gen_1. gen_37 (p_best action, plain restart) hit 0.807.
++  So the f16 gain in gen_38 vs gen_37 (+0.031) plausibly comes from the
++  BIPOP large/small alternating restarts, which give the search a second
++  broad global phase. Hypothesis (not law): the win is "let the search re-enter
++  a global regime after a local basin stalls", not the polish flavour.
++- f3/f4/f6/f7/f9 are >= 0.96 everywhere and >= 0.999 for f6/f9. Do not spend
++  a run on them; do not let a change regress them.
+ 
+-## 3. State of the source you inherit
++=> The single remaining bottleneck is f16. f3/f4/f6/f7/f9 are essentially saturated.
++
++## 3. State of the source you inherit (verified against the current tree)
+ `metabbo/` is frequently reset to the plain baseline: a single fixed F/CR DE,
+-`obs_dim=3`, binary reward. The mechanisms that scored gen_1's 0.9646 are
+-usually NOT present. Check with the editor before designing anything new.
++`obs_dim=3`, binary reward. In the tree as this guide was written, the Polish
++layer IS present (`_direction_set_polish` + `polish_budget`/`search_limit` in
++`ec_algorithm.py`) but the stagnation-restart (R1) and the 5-feature observation
++(R3) are NOT. Check with the editor before designing anything new; the single
++cheapest win is usually restoring a mechanism that already scored.
++
++What actually scored best (gen_1 0.9646, gen_38 0.9636) shared: a stagnation
++restart, a small accept-only terminal polish (< ~8% budget), and (gen_38) an
++alternating BIPOP restart topology. What scored worst (gen_42 0.9318) replaced the
++cheap polish with a full-covariance CMA-ES.
++
++If the inherited file is `shade_core.py`-based (SHADE with memory + archive +
++BIPOP restarts) rather than the simple DE above, that is the gen_38 lineage
++(0.9636) - keep it, and prefer extending it over rewriting.
+ 
+ ### Restore recipe (only if missing; verify by viewing first)
+ R1 Stagnation restart: keep a `stall` counter (reset on gbest improvement),
+@@ -58,39 +87,57 @@ R3 Learning layer: observation `[progress, rel_improve, gbest_f_norm, stall_frac
+    must tolerate a width-mismatched checkpoint: build `own = net.state_dict()`,
+    copy only shape-matching entries, `load_state_dict(own)`, refresh target_net.
+ 
+-## 4. Ranked queue of UNTRIED mechanisms (pick one, say why)
+-### Low-level (ec_algorithm.py)
+-L1 **Direction-set / Powell-style local search** (highest expected value for f16).
+-   Replace pure coordinate sweeps with a direction set that is updated from
+-   accepted displacement vectors (u = new_x - old_x), so the search follows the
+-   rotated ridges instead of the axes. Cheap, deterministic, no gradient needed.
+-### also
+-L2 **Bigger, better-spent polish budget**: give the local stage 20-30% of the
+-   budget, start `step = 0.05*(ub-lb)` (not 0.1), and re-run the local stage a
+-   second time after a restart rather than only at the very end.
+-L3 **IPOP-style scheduled restarts**: restart unconditionally every fixed slice
+-   of the budget with a population that GROWS (pop*2 on even restarts, capped by
+-   remaining budget), keeping the global best. Different from R1's single
+-   threshold trigger.
+-L4 **Mixed mutation**: alternate DE/rand/1 (explore) and DE/current-to-best/1
+-   (exploit) with a schedule in progress, instead of one fixed mutation.
+-L5 **Quasi-Newton-ish rank-1 polish**: from gbest, estimate a diagonal scaling by
+-   the accepted step lengths per direction and normalise the step componentwise.
++## 4. Ranked queue of mechanisms (pick one, say why)
++Status tags: [SCORED], [TRIED-BAD], [UNTRIED].
++### Low-level (ec_algorithm.py / shade_core.py)
++L1 [SCORED] Direction-set / Powell-style local search. Present now; it is part
++   of the 0.9636 lineage. Keep it, do not rip it out.
++L2 [TRIED-BAD] Big expensive terminal polish (a full-covariance CMA-ES over
++   ~15% budget). gen_42 tried exactly this and f16 fell to 0.6531. Do NOT
++   re-propose CMA-ES polish; small cheap accept-only polish is the right shape.
++L3 [UNTRIED, now top-ranked] **Alternating BIPOP restart topology** with SMALL
++   population + fresh memory + incumbent reseed at each restart. gen_38's f16=0.8374
++   (vs gen_37 0.807) is the evidence that re-entering a broad global phase after a
++   stall is the actual lever. If the inherited tree has only R1 partial restart, the
++   highest-value change is to upgrade it to alternating large/small restarts.
++L4 [UNTRIED] **Mixed mutation**: alternate DE/rand/1 (explore) and
++   DE/current-to-best/1 (exploit) with a progress schedule, instead of one fixed
++   mutation. Fits f16's rugged landscape.
++L5 [UNTRIED] **Soft restart on no-progress in the polish**: if the terminal
++   direction-set polish spends its budget without improving, re-seed a small DE
++   burst from gbest before the final accept-only polish. Cheap, bounded.
++L6 [UNTRIED] **Quasi-Newton-ish rank-1 polish**: warm-start the direction set
++   from the DE's accepted trial displacement vectors instead of the identity axes;
++   diagonal scale by accepted step lengths.
+ 
+ ### Learning layer (meta_learning.py) - only if low-level has no idea left
+-M1 **Continuous log-space reward shaping**: reward = log1p(max(0, init_f - f_new))
+-   instead of 1/0 on global-best improvement. On multimodal problems the binary
+-   reward is almost always 0.
+-M2 **Per-sweep epsilon schedule**: `reset()` restarts epsilon at 1.0 and decays it
+-   over the sweep (e.g. 1.0 -> 0.1 over ~30 generations). A global 0.999 decay
+-   means later problems train fully greedy.
+-M3 **Extend the action space** to also pick the mutation style or the population
+-   shrink factor; this requires changing the caller in ec_algorithm.py too, and
+-   `step` must still return a dict containing float `F` and `CR`.
++M1 [PARTLY TRIED] Continuous / relative reward shaping: gen_35 clipped a
++   scale-free relative gain and added a magnitude floor. No isolation run was
++   scored for it alone, so it is still unmeasured; binary 0/1 on global-best is
++   almost always 0 on rugged problems, so shaping the scalar is plausibly right.
++   If you touch the learning layer, do it together with the caller feeding a
++   real relative gain (not just the 0/1).
++M2 [UNTRIED] Per-sweep epsilon schedule: `reset()` restarts epsilon at 1.0 and
++   decays it within a sweep. A global 0.999 perpetual decay makes every later
++   problem train fully greedy; centring exploration on the hardest sweep is the
++   point.
++M3 [SCORED via gen_38] Extend the action space to also pick `p_best` (selection
++   pressure). gen_38 did exactly this (75 actions) and its f16 = 0.8374 tied the
++   best recorded. It needs the SHADE-style caller to read `p_best` from the params
++   dict; `step` must still return a dict with float `F` and `CR`.
+ M4 **Observation**: add `dim/50`, `evals/max_evals`, and population diversity
+    (std of fitness or mean pairwise distance). Keep the tolerant loader.
+ 
+-### Cross-cutting
++### Cross-cutting (note: bring-your-own-aniso-polish helper)
++X0 NEW-HELPER PITFALL: some past patches imported `/hada/hada_ext_adaptive_polish`
++   (or `hada_ext_aniso_polish`). Helper files at `/hada/` top level ARE inherited,
++   but if the task agent imports one that does not exist in the current tree the
++   generation scores 0 (import-time crash).  Rule: before importing a
++   `hada_ext_*` helper, `view` it first; if it is missing, either recreate it in
++   the same run (as a new file in `/hada/`) or fall back to the in-file
++   implementation in `metabbo/`. Never rely on an unviewed helper.
++
++Other
+ X1 Audit budget accounting: exactly one `evals` counter; increment on every
+    `evaluate_problem` call including initialisation, restarts and polish.
+ 
+diff --git a/task_agent.py b/task_agent.py
+index 429ee9f..4b46953 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -62,9 +62,22 @@ earlier generations, the hard API constraints, and a ranked queue of untried
+ mechanisms. findings.md records what was already tried and which hypotheses failed.
+ 
+ Key facts from the recorded scores: the only problem still leaving score on the
+-table is f16 (Weierstrass); f3/f6/f7/f9 are essentially saturated, so do not spend
+-the run improving them, and do not regress them. Most of the useful work left is
+-local search quality on narrow rotated rugged basins.
++table is f16 (Weierstrass); f3/f4/f6/f7/f9 are essentially saturated, so do not
++spend the run improving them, and do not regress them.
++
++Do NOT replace the cheap accept-only terminal polish with a full-covariance
++CMA-ES or any large heavyweight local optimizer. A generation that did exactly
++that dropped f16 from 0.837 to 0.653 and cost ~0.032 mean. Big expensive polish
++is a known-bad direction; small (<8% budget) accept-only polish is the right shape.
++
++The best recorded lineages all share: (a) a stagnation restart that re-enters a
++broad global phase, and (b) a SHADE/alternating BIPOP restart topology with a
++fresh success memory at each restart and the incumbent reseeded. If the inherited
++code only has a small partial restart, upgrading it to alternating large/small
++restarts is the single highest-value change you can make for f16.
++
++If you import a `/hada/hada_ext_*` helper, `view` it first. A helper that does not
++exist in the current tree makes the import crash and scores 0.
+ 
+ Step 0 (do this first): view `/hada/metabbo/ec_algorithm.py` and
+ `/hada/metabbo/meta_learning.py` and check whether the mechanisms the guide says

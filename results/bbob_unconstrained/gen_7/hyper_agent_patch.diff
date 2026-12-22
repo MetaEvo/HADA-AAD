@@ -1,0 +1,232 @@
+diff --git a/findings.md b/findings.md
+index 4e79516..747e423 100644
+--- a/findings.md
++++ b/findings.md
+@@ -4,6 +4,54 @@ Knowledge accumulated across generations. Read this before planning changes.
+ 
+ Append a short section per generation: what was tried, what worked, what failed, and the reasoning behind each conclusion.
+ 
++## Generation 2-6 replay summary (recorded scores, this run)
++- Lineage best on validate is gen_1 = 0.96463; gen_2..gen_6 all ~0.935-0.936
++  (best lineage scores list in progress_info_*.txt: [0.86316, 0.96463]). So the
++  run regressed after the first successful edit and never recovered.
++- Train split moved the other way and the regression is measurable per function:
++  * f10 (Schaffers F7, ill-conditioned): gen_1 0.9943 -> gen_4 0.9754 -> gen_6 0.9430
++  * f15 (Rastrigin, rugged):           gen_1 0.9418 -> gen_4 0.9609 -> gen_6 0.8332
++  * f2 (ellipsoid):                    gen_1 1.0000 -> gen_6 0.9911
++  * train mean:                        gen_1 0.9903 -> gen_4 0.9879 -> gen_6 0.96835
++- Gen_4 introduced a Powell direction-set polish consuming ~12% of the eval
++  budget in ONE terminal pass. Gen_5/Gen_6 turned that into 3 interleaved
++  DE/polish stages, which cut the DE to roughly 1/3 of the budget.
++- Hypothesis (supported by the recorded per-function deltas above): the drop is
++  caused by local-search *budget theft*, not by the polish being useless. On
++  f10/f15 the DE is still making progress when its budget is truncated, and the
++  polish only accepts strict improvements so it cannot compensate. Extra polish
++  stages therefore reduce the score. This is a measurement-backed conclusion for
++  this domain, but it is still a hypothesis about generalization: gen_6 differed
++  from gen_5 in several ways at once.
++- Gen_1's mechanisms, which are the incumbent to beat: cheap coordinate
++  `_pattern_search` tail, elitist `_restart_population` on stagnation, and a 5-D
++  DQN observation. Note gen_1 used the *cheap* polynomial-free coordinate
++  search, not Powell.
++- Validate (gen_6, 5 seeds): f3 0.934, f4 0.949, f6 0.9999, f7 0.954, f9 0.999,
++  f16 0.777. f3/f4/f7 are ill-conditioned/step-shaped and f16 is rugged; these
++  are the only non-saturated losses, and they are exactly the landscapes where
++  a single scalar F/CR action cannot express anisotropy.
++- gen_2's task agent chat history shows a malformed str_replace followed by a
++  re-prompt; the run still produced a valid diff, so the editor retry path works
++  but wastes turns. Keep asking for small edits.
++
++## Generation 7 (planned by the design layer)
++- Created `/hada/hada_ext_advanced_recipe.md`: copies the recorded per-function
++  table above, states that polish stages must not be added, and prescribes ONE
++  mechanism, L-SHADE: linear population size reduction (40 -> pop_min),
++  success-history memory for per-individual F/CR (controller keeps setting the
++  centre), an external archive for the difference vector, current-to-pbest
++  mutation, and a thin 4% coordinate tail instead of the 12% Powell schedule.
++- Learning layer kept small and coupled: one extra observation, population
++  fraction, obs_dim 5 -> 6, action grid unchanged.
++- task_agent.py instruction now orders readings (advanced recipe, guide,
++  findings) and forbids adding another polish stage or lengthening the polish
++  budget.
++- Expectation to test, not a law: LPSR+SHADE should recover f10/f15 to >=gen_1
++  levels and lift f4/f7, while leaving f3/f6/f9 saturated. If validate does not
++  exceed 0.96463 the SHADE premise is wrong and the next change should move to
++  an anisotropic mutation (CMA-like covariance) instead.
++
+ ## Generation 1 (from gen_initial, mean score 0.863)
+ - Recorded scores: unimodal/quadratic problems are near-solved (f4 0.97, f7 0.98,
+   f9 0.98); the loss is concentrated in multimodal problems, f6=0.69 and f16=0.67,
+diff --git a/task_agent.py b/task_agent.py
+index 46910d7..8133062 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -55,18 +55,32 @@ Be aware: you cannot execute the code. You design blind, and the harness trains
+ scores the algorithm after you finish. So make the change you are most confident in,
+ keep it runnable, and don't leave debugging output in the algorithm.
+ 
+-Read `/hada/hada_ext_bbob_guide.md` before choosing a direction: it records the
+-scoring formula, which problems actually limit the score, and which mechanisms
+-usually help. It is a guide, not a law; you may test alternatives.
+-
+-A cheap high-value strategy when unsure: target the multimodal / multi-funnel
+-problems named in the guide at the low-level search layer (adaptive population,
+-restart on stagnation, mixed mutation, light local search), OR strengthen the
+-learning layer (reward shaping, richer observation, better action resolution).
+-Do both over successive runs.
++READ FIRST, in this order: `/hada/hada_ext_advanced_recipe.md`, then
++`/hada/hada_ext_bbob_guide.md`, then `/hada/findings.md`. The advanced recipe
++carries the RECORDED scores of the latest generations, states which mechanism
++is currently holding the score back, and gives the concrete next change
++(L-SHADE / LPSR + success-history memory + archive, thin 4% coordinate tail).
++It is a guide, not a law; you may test alternatives, but justify them against
++the recorded numbers.
++
++The recorded evidence is unambiguous: the generation that added *more*
++local-search stages (interleaved Powell polish) LOST validate and train score,
++and the best lineage so far applied only a cheap coordinate tail. So:
++- do NOT add another polish/refinement stage or lengthen the polish budget;
++  polishing is saturated on f3/f6/f9 and its extra passes crowd out the DE on
++  the ill-conditioned and rugged functions (f4/f7/f10/f15/f16);
++- the productive direction is at the LOW-LEVEL search layer: population-size
++  scheduling (LPSR), per-individual success-history memory for F/CR, an
++  external archive for diversity, and current-to-pbest mutation -- this is
++  what a single scalar F/CR action cannot express on a 1e6-condition ellipsoid;
++- on the learning layer, keep the change small and coupled to the search: one
++  extra observation component (population fraction) so the controller can tell
++  explore from exploit, no change to the 5x5 action grid.
++Change both layers over successive runs; never sit on one, and never re-apply
++something already listed as done in `/hada/findings.md`.
+ {prev_context}
+ Rules:
+-1. Read the source code first (including `/hada/hada_ext_bbob_guide.md`).
++1. Read the source code first (including `/hada/hada_ext_advanced_recipe.md` and `/hada/hada_ext_bbob_guide.md`).
+ 2. Apply the change with the `editor` tool: `str_replace` for an existing file, `insert` for adding lines. Reading files is not a change. Prefer several small, targeted edits over one large rewrite; a large `new_str` is the usual cause of malformed tool calls.
+ 3. One coherent change; keep the code runnable and keep signatures matching their callers. Check the constraints in the guide; the domain harness constructs your classes and reads specific keys.
+ 4. Change only what is needed, and keep `domains/{domain}/` read-only: it defines how your algorithm is scored and must not be altered.
+diff --git a/hada_ext_advanced_recipe.md b/hada_ext_advanced_recipe.md
+new file mode 100644
+index 0000000..2c7901f
+--- /dev/null
++++ b/hada_ext_advanced_recipe.md
+@@ -0,0 +1,120 @@
++# Hard recipe: L-SHADE (LPSR + archive) with a thin polish tail
++
++This file is written by the design layer. It combines the RECORDED scores from
++the latest generation with a concrete, copy-ready mechanism. Read it together
++with `hada_ext_bbob_guide.md`.
++
++## 1. What the recorded numbers actually say (measurements, not opinion)
++
++Validate split, gen_6, 5 seeds, mean 0.93545:
++
++| function | score | std |
++|---|---|---|
++| f3  (linear slope)        | 0.9338 | 0.018 |
++| f4  (ill-conditioned ell.) | 0.9488 | 0.015 |
++| f6  (one-funnel multimodal)| 0.9999 | 0.000 |
++| f7  (step ellipsoid)       | 0.9542 | 0.031 |
++| f9  (one-funnel multimodal)| 0.9990 | 0.001 |
++| f16 (Weierstrass rugged)   | 0.7770 | 0.037 |
++
++Train split (gen_1 vs gen_4 vs gen_6), same 8 functions:
++
++| train fn | gen_1 | gen_4 (single late polish) | gen_6 (3-stage interleaved polish) |
++|---|---|---|---|
++| f2  | 1.0000 | 1.0000 | 0.9911 |
++| f10 | 0.9943 | 0.9754 | 0.9430 |
++| f12 | 1.0000 | 1.0000 | 0.9997 |
++| f15 | 0.9418 | 0.9609 | 0.8332 |
++| train mean | **0.9903** | 0.9879 | 0.96835 |
++
++Best validate lineage across the whole run: **gen_1 = 0.96463**. gen_2..gen_6
++were all ~0.935.
++
++### Conclusions drawn from those numbers
++
++1. Every generation since gen_1 has *lost* validate score. gen_1 is the
++   incumbent to beat, and its mechanisms were: cheap coordinate
++   `_pattern_search` tail + elitist `_restart_population` + 5-D DQN observation.
++2. **Polishing is saturated and actively harmful.** gen_4 (one late polish) kept
++   f10/f15 near-gen_1. gen_6 (three interleaved polish stages, Powell direction
++   set with expansion loops) cut the DE budget to ~1/3 and cost f10 0.975->0.943
++   and f15 0.961->0.833. So: adding *more* local-search stages is the main thing
++   holding performance back right now. Do not add a fourth schedule.
++3. The validate loss that is *not* polish-related is f3/f4/f7 (0.93-0.95) and
++   f16 (0.78). f3/f4/f7 are ill-conditioned / step-shaped: they need covariance
++   adaptation and population-size scheduling, not local search. f16 needs the
++   same again, plus more independent global tries before the budget runs out.
++4. The DQN is training (loss 28..234, nonzero return) but its F/CR never
++   becomes *anisotropic*: a single scalar F, CR cannot rescale a 1e6-condition
++   ellipsoid. That is a property of the search, not of the learner.
++
++## 2. The change to make next: L-SHADE (linear population size reduction)
++
++Do exactly this and nothing else, in `ec_algorithm.py`:
++
++* Replace the staged polish alternation with ONE loop from `evals < max_evals`.
++* Reserve a **small** tail only: `polish_budget = int(0.04 * self.max_evals)`
++  (<= 400 eval at 10000). Keep the existing `_pattern_search` (coordinate,
++  cheap) for that tail. Delete the Powell stage machinery from the main loop
++  (`stage_de_targets`, `polish_chunk`, `n_stages`, `_direction_set_polish` call
++  inside the loop). You may leave the helper function defined and unused.
++* Population size follows L-SHADE: `pop_size_g = round(
++      pop_min + (pop_max - pop_min) * (max_evals - evals) / max_evals )`
++  with `pop_max = self.pop_size` (harness passes 40), `pop_min = max(6, 2*self.dim//4)`.
++  When it shrinks, delete the *worst* individuals (keep gbest and the best
++  `pop_size_g` by fitness). Only recompute the size at generation boundaries.
++* **Success-history memory** (this is the missing low-level mechanism):
++  - keep `H = 10` slots, arrays `mem_F`, `mem_CR` initialised to 0.5.
++  - each generation: sample `F_i ~ N(mem_F[k], 0.1)` clipped to [0.05, 1.0],
++    `CR_i ~ N(mem_CR[k], 0.1)` clipped to [0, 1], k random per individual.
++  - the DQN controller still sets the **centre**: `F_i = clip(0.5*F_i + 0.5*F_ctrl, ...)`,
++    same for CR. That keeps the learning layer in charge of the global
++    adaptation speed while the per-individual memory adds the resolution a
++    scalar action cannot express.
++  - after the trial/survivor pass, for every individual that improved: append
++    `(F_i, CR_i, improvement)` to the success arrays. At the end of the
++    generation, if any successes: `mem_F[i] = Lehmer_mean(F_succ)`,
++    `mem_CR[i] = arithmetic_mean(CR_succ)` in the slot `i = gen % H`.
++  - keep an **external archive** (list, cap `len == pop_max`) of parent vectors
++    that were replaced by a better trial; for the difference vector `b - c`,
++    pick `c` from `pop + archive` (50/50). This is the SHADE diversity source
++    and it is what lets a shrunk population still move.
++* Mutation stays current-to-pbest/1: `mutant = x_i + F_i*(x_pbest - x_i) + F_i*(x_r1 - x_archive_or_r2)`
++  with `p = 0.2` best fraction (`x_pbest` sampled from the best 20% each trial).
++* Stagnation restart: keep `_restart_population` but only if
++  `evals < 0.7*max_evals` and `stall >= stall_limit`; do NOT shrink the
++  population there (LPSR already does the shrinking). Re-seed the worst half
++  uniformly and keep the incumbent.
++* `stats` must still expose `gbest_f` and `initial_gbest_f`; every
++  `evaluate_problem(...)` call must increment `evals` exactly once (the
++  archive / memory code evaluates nothing).
++
++### Why this should move the recorded losses
++
++* f3/f4/f7: LPSR + current-to-pbest with archive is the standard fix for
++  ill-conditioned and step-shaped landscapes under a fixed evaluation budget;
++  it spends the early budget on many independent probes and the late budget
++  on a small set of focused ones. This is what the current all-40-individuals-
++  for-10000-evals DE cannot do.
++* f16: more independent tries (large early population + restarts) and a 4%
++  coordinate tail on the final incumbent, instead of Powell stages that eat
++  12% of the budget.
++* f10/f15 regression: go away because the DE no longer stops at 1/3 budget.
++
++## 3. Learning-layer side (must also change, but keep it small)
++
++The observation is already 5-D (`progress, rel_improve, gbest_f_norm,
++stall_frac, gap_norm`). Add **one** new component, `pop_frac = pop_size_g /
++pop_max`, so the controller can tell whether it is in the explore or exploit
++phase, and set `obs_dim = 6`. Reuse the existing shape-tolerant `load()`
++(it already skips mismatched tensors). The action grid stays 5x5; do not
++change bins.
++
++## 4. Rules that must never be broken
++
++* `evaluate_problem(problem, x)` returns a scalar float and is not renamed.
++* `stats['gbest_f']` and `stats['initial_gbest_f']` exist.
++* `controller.reset(...)`, per-generation get-params, and
++  `controller.store_reward(improved, next_obs, is_stop)` keep being called
++  exactly as the current code does.
++* Do not touch `domains/`.

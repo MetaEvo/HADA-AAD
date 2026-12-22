@@ -1,0 +1,31 @@
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+index 38ac828..21dd07c 100644
+--- a/hada_ext_bbob_guide.md
++++ b/hada_ext_bbob_guide.md
+@@ -49,10 +49,12 @@ below are `recorded`, not guessed, unless a line says otherwise.
+   stall_frac, gap_norm, pop_frac) with the tolerant loader. So **do NOT spend this
+   generation's budget re-adding R5-R8** -- they are present. Re-adding them is the
+   classic malformed patch that silently regresses the score.
+-- Newly recorded this turn (container outputs, supersede the older numbers above):
+-  `/hada/outputs/bbob_unconstrained_eval_validate/report.json` scored **0.9879833**
+-  (multi-seed 0.98797 +- 0.0022 over seeds 42-46), and the matching train report
+-  scored **0.9937**. Both are best-ever measured, far above gen_7's 0.9687/0.9921.
++- RECORDED (container outputs, supersede the older numbers above):
++  `/hada/outputs/bbob_unconstrained_eval_validate/multi_seed_report.json` =
++  **0.98797 +- 0.00223** over seeds 42-46, and `/hada/outputs/bbob_unconstrained_eval/report.json`
++  (train) = **0.9925125**. Both are best-ever measured, far above gen_7's 0.9687/0.9921.
++  Per-seed validate means are 0.9885/0.9895/0.9836/0.9895/0.9888, i.e. seed 44 alone
++  loses ~0.5%: the config is already fairly robust, so robustness work is second-order.
+   Interpretation (reasoning, not measured): the gain came from the LARGE terminal
+   endgame (N1 at 0.03-0.08 -> 0.20-0.22 of the budget) on top of R5-R8, i.e. the
+   bundle, not SHADE alone. A gen_23-style refactor into a separate `shade_core`
+@@ -119,7 +121,8 @@ R8 (gen_7) Controller observation widened to 6 dims: add `pop_frac = pop_size/po
+ already applied: R1 stagnation restart, R2 terminal budget reserve, R3 learning
+ layer observation/reward/loader, R4 direction-set polish, L7 memetic trigger schedule,
+ L2 stage-split hybrid polish (gen_6), R5 SHADE current-to-pbest/1, R6 archive, R7 LPSR,
+-R8 6-dim observation (gen_7 -- the current best configuration on BOTH splits).
++R8 obs_dim=6, N6 per-dimension polish step vector, M1 log1p reward -- all verified present in the container source this turn and all folded into the 0.98797 score.
++R8 obs_dim 6 with tolerant loader (gen_7), and N6+M1 are also already applied and measured.
+ If one of these is missing from the source, restoring it is a legitimate patch.
+ 
+ ### 4b. Untried queue (gen-relative rank, best first)

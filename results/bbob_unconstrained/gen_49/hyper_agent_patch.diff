@@ -1,0 +1,280 @@
+diff --git a/findings.md b/findings.md
+index c43bbb3..af07314 100644
+--- a/findings.md
++++ b/findings.md
+@@ -137,3 +137,42 @@ Append a short section per generation: what was tried, what worked, what failed,
+        inside `metabbo/`. Top-level `/hada` helpers are inherited; `metabbo/` is
+        not. Future generations should push any new keeper mechanism out to
+        `/hada/hada_ext_*.py` in the same generation that first scores it.
++
++## Generation "now" (run reached gen_48; read the live outputs, not the log)
++- H4 from the previous section is PARTLY confirmed and needs correction. The tree
++  inherited SHADE + obs_dim=5 (both present), so the restore from the previous
++  turn WORKED and is now the default state. But the measured validate score on
++  this tree is **0.96343**, not 0.97945 and not 0.98798. So H4's optimistic half
++  is FALSE: restoring R0+R3 does NOT by itself reproduce gen_23.
++- RECORDED per-problem, this is the most useful table in the log so far
++  (`outputs/bbob_unconstrained_eval_validate/predictions.csv`):
++  f3 0.9885, f4 0.9879, f6 1.0000, f7 0.9961, f9 0.9996, **f16 0.8085** -> 0.96343.
++  Train (`outputs/bbob_unconstrained_eval/predictions.csv`): f1/f2/f5/f12 1.0,
++  f8 0.9997, f10 0.9991, f11 0.9952, f15 0.9531 -> 0.99339.
++  Per-gen train reports in this run were 0.9934-0.9942 (gen_23 was 0.9925), so the
++  CURRENT tree is already at or above gen_23 on TRAIN. The whole deficit vs
++  gen_23's lineage 0.98798 is f16 on VALIDATE. Inference (reasoning, not measured):
++  gen_23's f16 must have been ~0.956, so ~0.147 of RI on f16 was lost somewhere
++  between gen_23 and the reset, and it is in the endgame, not the SHADE core.
++- ACTION (low-level, in the inherited helper `hada_ext_shade_core.py`, NOT in
++  metabbo/ so it survives the reset): (a) endgame budget 2->8% of max_evals
++  (200 -> 800 evals at dim=20); (b) polish budget split three ways instead of
++  giving (1+1)-ES half; (c) NEW phase 3, a Powell direction-set pass that builds
++  its basis from accepted net displacement vectors in a normalized box, so it can
++  follow f16's rotated ridge. All three phases are accept-only, so this change
++  cannot regress f3/f4/f6/f7/f9 -- it can only move budget from SHADE to polish.
++  That is its risk: f10/f15/f11 might drop if SHADE needed those ~600 evals.
++  Watch f10 (0.9991) and f15 (0.9531) in the next report.
++- Guide + task_agent step 0 rewritten so the next generation is not told to
++  re-restore R0/R3 (that instruction was stale and would have burned a run).
++- Hypotheses for next generation (NOT laws):
++  (H7) if validate f16 rises above ~0.85 the endgame budget+Powell phase is the
++      lever; if it stays at ~0.81 the lever is the SHADE core's inability to
++      rotate, and L5 (rotated-subspace mutation) is the next pick.
++  (H8) f15 (train 0.9531, opt 1000.0) is a DIFFERENT failure from f16 -- it is
++      not rugged, it is a mis-scaled flat valley. A plain increase in the (1+1)-ES
++      sigma or a larger initial dstep in phase 3 helps f15 more than f16.
++  (H9) the learning layer has STILL never been given measured attribution (M1/M2
++      untried). Every gain so far has come from the low-level search. If a run
++      changes only meta_learning.py and the score does not move, that is
++      evidence to stop spending runs there.
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+index 2cc9c06..16a3ba9 100644
+--- a/hada_ext_bbob_guide.md
++++ b/hada_ext_bbob_guide.md
+@@ -29,6 +29,22 @@ tables below, which are history only).** Recorded from the tracked
+ Best lineage genids: initial, gen_4, gen_6, gen_23
+ Best lineage scores (validate): 0.86316, 0.93362, 0.93545, **0.98798**
+ Best-ever seen score (any gen): **0.98798 at gen_23**.
++
++**CURRENT TREE STATE, measured this generation (do not re-derive it).**
++The working tree ALREADY contains SHADE (R0) and `obs_dim=5` (R3): `ec_algorithm.py`
++imports `hada_ext_shade_core.ShadeOptimizer` and `meta_learning.py` has
++`obs_dim: int = 5` with the tolerant `load()`. So **the restore is DONE -- do not
++spend a run re-staging it**. Measured on the tree as inherited:
++- validate (6 problems, 5 seeds) = **0.96343**, per problem:
++  f3 0.9885, f4 0.9879, f6 **1.0000**, f7 0.9961, f9 0.9996, **f16 0.8085**.
++  f16 alone is worth (0.956-0.809)/6 = +0.0245 of mean score. It is the ONLY gap.
++- train (8 problems, 1 seed) = **0.99339**: f1/f2/f5/f12 = 1.0, f8 0.9997,
++  f10 0.9991, f11 0.9952, f15 0.9531. Train gap is f15 then f11.
++- Per-generation evals since the restoration (gens 35/37/38/47/48 style patches):
++  train report.json has been 0.9934-0.9942, i.e. the restore reproduces the
++  train level of gen_10+ but **does not reproduce gen_23's validate 0.98798**.
++  Reading (hypothesis): the loss is entirely f16 endgame quality, i.e. the
++  polish detail, not the SHADE core. That is what the guide now targets.
+ A 0.97945 plateau (gens 10-22) preceded it. The progression that matters:
+ | snapshot | validate | what was added |
+ |---|---|---|
+@@ -167,15 +183,28 @@ R3 Learning layer: observation `[progress, rel_improve, gbest_f_norm, stall_frac
+ Status markers: [TRIED] = measured (see section 2), [HELPER] = implemented and
+ ready to restore from a `/hada` top-level file, [UNTRIED] = safe to pick now.
+ 
+-**The tree is baseline, so NO low-level mechanism is [PRESENT] right now.**
+-Restoring R0+R3 (SHADE + obs_dim=5) is the top action and should be done in the
+-SAME run; after that, the highest-value *new* work is the f16 gap (validate) and
+-f11/f15 (train). Do not spend a run on f3/f4/f6/f7/f9.
++**The tree is NOT baseline any more: R0 (SHADE) and R3 (obs_dim=5) are PRESENT
++and the run is measured at validate 0.96343 / train 0.99339 (see section 2).**
++Do NOT spend a run re-restoring them. The single remaining validate gap is **f16
++(0.8085 of a 0.956-implied target)**, and the train gaps are f15 (0.9531) then
++f11 (0.9952). The top item below is therefore endgame polish QUALITY, not
++another restore. Do not spend a run on f3/f4/f6/f7/f9 -- they are at 0.988-1.00.
+ 
+ ### Low-level (ec_algorithm.py)
+-- [PRESENT/TRIED] L1 Direction-set / Powell-style local search
+-  (`_direction_set_polish`, budget 5..12% via `polish_budget`). Kept the train
+-  mean high but f10 regressed vs gen_1, so polish CAN cost a good incumbent.
++- [PRESENT, in the helper / TRIED] L1 Direction-set / Powell-style local
++  search. It now lives in `hada_ext_shade_core._terminal_polish` phase 3, and the
++  endgame budget was raised from 2-5% to 8-12% of max_evals this generation because
++  the measured tree had only 200 of 10000 evals for the polish while f16 sat at
++  0.8085. UNMEASURED so far: if a later run's validate f16 is still ~0.81, the
++  direction-set phase is not the lever and the next thing to try is L5 below.
++- **L5 [UNTRIED, TOP PICK for f16] Rotated-subspace sampling in the SHADE step.**
++  Instead of only current-to-pbest/1 along coordinate differences, occasionally
++  (every ~20 generations) build a local basis from the last ~dim accepted
++  displacement vectors of the whole population and mutate in that basis: `x = gbest
++  + G * (Y a)` where `a` are the difference coefficients projected onto the basis.
++  This is the cheapest way to make the CORE rotation-aware rather than only the
++  endgame. Aim it at f16; it cannot hurt f3/f4/f6/f9 because the SHADE selection
++  still keeps the better of parent and trial.
+ - [PRESENT/TRIED] R1 stall-triggered restart (`_restart_population`). On the
+   train split it did not help and f15 dropped. Do not stack it unattended.
+ - **L2 [UNTRIED, TOP PICK] Sequential (stage-wise) hybrid instead of a single
+diff --git a/hada_ext_shade_core.py b/hada_ext_shade_core.py
+index d63f6f4..196bfe0 100644
+--- a/hada_ext_shade_core.py
++++ b/hada_ext_shade_core.py
+@@ -88,8 +88,14 @@ class ShadeOptimizer:
+         rng = np.random.RandomState(0 if seed is None else int(seed))
+         pop_init = int(self.pop_size)
+         pop_size = pop_init
+-        polish_budget = int(min(max(2 * self.dim, 0.02 * self.max_evals),
+-                                0.05 * self.max_evals))
++        # Endgame budget: 8% of the total, capped at 12%. The earlier 2%/5%
++        # setting left only 200 of 10000 evals for the polish, and the f16 gap
++        # (validate 0.8085 on the restored tree vs ~0.956 implied by gen_23's
++        # 0.98798 lineage score) is an endgame gap. Accept-only polish cannot
++        # lower the score, so the extra evals are a bet that they beat what
++        # SHADE would have done with them.
++        polish_budget = int(min(max(3 * self.dim, 0.08 * self.max_evals),
++                                0.12 * self.max_evals))
+         search_limit = max(pop_size, self.max_evals - polish_budget)
+         pop = rng.uniform(lb, ub, (pop_size, self.dim))
+         if x0 is not None:
+@@ -238,18 +244,30 @@ class ShadeOptimizer:
+         return gbest.tolist(), self.stats
+ 
+     def _terminal_polish(self, problem, gbest, gbest_f, evals, rng, span):
+-        """Accept-only polish: (1+1)-ES with 1/5 rule, then per-dimension pattern
+-        search. Accepting only improvements means the score can only rise vs SHADE.
+-        Phase 1 is capped at half the remaining budget so phase 2 always runs.
+-        Per-dimension steps (gen_24 N6): only the axes whose probes failed are
+-        halved, so a stiff rotated axis cannot force every axis to retreat.
++        """Accept-only polish in three capped phases.
++
++        Phase 1: (1+1)-ES with the 1/5 success rule (isotropic random directions).
++        Phase 2: per-dimension pattern search; only the axes whose probes failed
++          are halved (gen_24 N6), so one stiff rotated axis cannot force the
++          whole step vector to retreat.
++        Phase 3: Powell / direction-set pass whose basis is progressively replaced
++          by accepted net displacement vectors, so the search can rotate into a
++          narrow valley instead of only stepping along coordinate axes.
++
++        Every phase accepts only strict improvements, so the polish can never
++        return a worse incumbent than SHADE handed it. Each phase is capped so
++        the next one always gets budget.
+         """
+         x = np.asarray(gbest, dtype=float).copy()
+         f = float(gbest_f)
+         sigma = 0.05 * span
+         wins = 0
+         trials = 0
+-        phase1_cap = evals + max(2 * self.dim, (self.max_evals - evals) // 2)
++        # Split the polish budget three ways: 1/3 random-direction (1+1)-ES,
++        # then the coordinate phase, then the direction-set phase below. The
++        # old cap gave phase 1 half of everything, starving the two
++        # structure-aware phases that f16 actually needs.
++        phase1_cap = evals + max(2 * self.dim, (self.max_evals - evals) // 3)
+         while evals < min(phase1_cap, self.max_evals):
+             y = self._reflect(x + sigma * rng.randn(self.dim))
+             yf = self._eval(problem, y)
+@@ -265,7 +283,10 @@ class ShadeOptimizer:
+                 wins = 0
+                 trials = 0
+         steps = 0.02 * span
+-        while evals < self.max_evals:
++        # Phase 2 must not eat the whole budget: without this cap the coordinate
++        # loop ran until max_evals and phase 3 (direction set) never executed.
++        phase2_cap = evals + max(4 * self.dim, (self.max_evals - evals) // 2)
++        while evals < min(phase2_cap, self.max_evals):
+             improved = False
+             for j in range(self.dim):
+                 if evals >= self.max_evals:
+@@ -290,5 +311,52 @@ class ShadeOptimizer:
+             if not improved:
+                 if float(np.max(steps)) <= 1e-10 * float(np.max(span)):
+                     break
++        # Phase 3: Powell-style direction-set pass (added this generation).
++        # The coordinate phase above moves along the axes only, so it cannot
++        # follow a rotated narrow ridge -- which is exactly f16 (Weierstrass).
++        # Here the basis is progressively REPLACED by accepted net displacement
++        # vectors, so the search rotates into the valley. Moves are made in a
++        # normalised [0,1]^dim box and only strict improvements are kept, so the
++        # score can never fall below what phases 1-2 produced.
++        lb = self.lower_bounds
++        ub = self.upper_bounds
++        span_safe = np.where(span > 0, span, 1.0)
++
++        def _to_x(yv):
++            return np.clip(lb + np.clip(yv, 0.0, 1.0) * span_safe, lb, ub)
++
++        yv = np.clip((np.asarray(x, dtype=float) - lb) / span_safe, 0.0, 1.0)
++        dirs = np.eye(self.dim)
++        dstep = 0.01
++        while evals < self.max_evals and dstep > 1e-7:
++            y_start = yv.copy()
++            f_start = f
++            for k in range(self.dim):
++                if evals >= self.max_evals:
++                    break
++                d = dirs[k]
++                for sign in (1.0, -1.0):
++                    if evals >= self.max_evals:
++                        break
++                    y_probe = np.clip(yv + sign * dstep * d, 0.0, 1.0)
++                    f_probe = self._eval(problem, _to_x(y_probe))
++                    evals += 1
++                    if f_probe < f:
++                        yv, f = y_probe, float(f_probe)
++                        break
++            disp = yv - y_start
++            if f < f_start:
++                nd = float(np.linalg.norm(disp))
++                if nd > 1e-12:
++                    # Rotate the basis: drop the oldest direction, append the
++                    # net displacement that the accepted moves produced.
++                    # np.roll, not dirs[:-1] = dirs[1:], to avoid relying on
++                    # numpy's overlapping-slice copy semantics.
++                    dirs = np.roll(dirs, -1, axis=0)
++                    dirs[-1] = disp / nd
++                dstep = min(0.25, dstep * 1.3)
++            else:
++                dstep *= 0.5
++        x = _to_x(yv)
+         return x, f, evals
+ 
+diff --git a/task_agent.py b/task_agent.py
+index 83bdd41..c87a9e1 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -68,21 +68,27 @@ Do not spend the run on f3/f4/f6/f7/f9, and do not regress them. Most of the
+ useful work left is the balance of exploration vs endgame local search on narrow
+ rotated rugged basins.
+ 
+-Step 0 (do this first, and expect it to be the main work): view
+-`/hada/metabbo/ec_algorithm.py` and `/hada/metabbo/meta_learning.py` and check
+-what is present. `/hada/metabbo/` is RESET TO THE PLAIN BASELINE BETWEEN
+-GENERATIONS, so the mechanisms that actually scored are usually GONE. The two
+-biggest recorded wins are:
+-  R0 SHADE / L-SHADE low-level search (validate 0.9687 -> 0.97945 at gen_10).
+-     The full optimizer survives at `/hada/hada_ext_shade_core.py`.
+-  R3 Learning layer with `obs_dim=5` (validate 0.97945 -> 0.98798 at gen_23, the
+-     best lineage score in the whole run) plus a tolerant `load()`.
+-If either is missing (check for `hada_ext_shade_core` import in ec_algorithm.py
+-and for `obs_dim: int = 5` in meta_learning.py), RESTORE IT. That is not
+-re-treading old ground -- the guide's section 3 has the exact recipe and it is
+-the highest-value edit available to you, because the tree has never contained
+-both at once since the reset. Only when both are already present should you
+-design a NEW mechanism.
++Step 0 (do this first): view `/hada/metabbo/ec_algorithm.py`,
++`/hada/metabbo/meta_learning.py` and `/hada/hada_ext_shade_core.py` and check
++what is present. `/hada/metabbo/` is RESET BETWEEN GENERATIONS, so only the two
++stub lines that delegate to the helpers survive. Verify these three facts:
++  R0 `ec_algorithm.py` imports `ShadeOptimizer` from `hada_ext_shade_core` and
++     the public `DEOptimizer` subclasses it. If that import is gone, RESTORE it
++     (guide section 3, ~6 lines). The real optimizer lives in the helper, so
++     change BEHAVIOUR there, not in `metabbo/`.
++  R3 `meta_learning.py` has `obs_dim: int = 5` and a tolerant `load()`. If
++     missing, restore it (guide section 3).
++  The helper's `_terminal_polish` has THREE phases: (1+1)-ES, coordinate
++     pattern search, then a Powell-style direction-set pass, and the endgame
++     budget is 8-12% of max_evals. This was added by the hyper agent because the
++     measured f16 gap is an endgame gap. Do NOT undo it or shrink the budget
++     back to 2-5%; if you want to change the endgame, change it *in the helper*
++     and explain why.
++Restoring a missing R0/R3 is the highest-value edit if it applies. If all three
++are present (the usual case now), do NOT re-restore -- design a NEW mechanism
++from the guide's section 4 queue instead. The current tree measures validate
++0.96343 (f16 = 0.8085 is the only real gap) and train 0.99339 (f15 0.9531 and
++f11 0.9952 are the gaps).
+ 
+ What to try if a restore was not needed: read section 4 of the guide and pick
+ the highest item marked [UNTRIED] that you trust, state which one and which split

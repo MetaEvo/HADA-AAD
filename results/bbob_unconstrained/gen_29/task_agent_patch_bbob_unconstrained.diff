@@ -1,0 +1,44 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index d5ca76d..bdaf8cd 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -306,7 +306,7 @@ class DEOptimizer:
+         # (fine ES + basin-hop), so it is worth a slightly larger slice of the
+         # budget: 18% instead of 12%, leaving 82% for the SHADE search phase.
+         polish_budget = int(min(max(2 * self.dim, 0.05 * self.max_evals),
+-                                0.18 * self.max_evals))
++                                0.30 * self.max_evals))
+         search_limit = max(pop_size, self.max_evals - polish_budget)
+         stall = 0
+         
+@@ -577,4 +577,12 @@ class DEOptimizer:
+             'initial_population_positions': initial_population_positions.tolist(),
+             'initial_population_fitness': initial_population_fitness.tolist(),
+         }
+-        return gbest.tolist(), self.stats
+\ No newline at end of file
++        return gbest.tolist(), self.stats
++
++# --- hada_ext_sep_polish wiring (append at the very END of the file) ---
++import importlib.util as _hada_uil
++_spec = _hada_uil.spec_from_file_location(
++    'hada_ext_sep_polish', '/hada/hada_ext_sep_polish.py')
++_mod = _hada_uil.module_from_spec(_spec)
++_spec.loader.exec_module(_mod)
++DEOptimizer = _mod.install(DEOptimizer)
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index 0bf1700..6269af2 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -234,6 +234,11 @@ class DiscreteDQNController(ParamController):
+                 stall_frac = min(1.0, stall / max(1.0, stall_limit))
+                 shaped_reward -= 0.05 * stall_frac
+ 
++        # Clip the shaped reward so a single large jump cannot dominate the
++        # Bellman targets; the stagnation penalty is already small, so the
++        # lower bound only trims pathological negatives.
++        shaped_reward = float(min(1.0, max(-0.2, shaped_reward)))
++
+         transition = (
+             self._last_obs_tensor.clone(),
+             self._last_action_idx,

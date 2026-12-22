@@ -1,0 +1,415 @@
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index bfe68c8..a8ed9e6 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -129,6 +129,10 @@ class DiscreteDQNController(ParamController):
+             self.optimizer = torch.optim.Adam(self.net.parameters(), lr=lr)
+             self.buffer_capacity = buffer_capacity
+             self.replay_buffer = []
++            # Per-transition priorities for prioritized experience replay.
++            self.priorities = []
++            self.per_alpha = 0.6      # how strongly priority biases sampling
++            self.per_beta = 0.4       # importance-sampling correction exponent
+             self.buffer_pos = 0
+ 
+         if model_path and not training:
+@@ -200,7 +204,25 @@ class DiscreteDQNController(ParamController):
+             self._last_action_idx = idx
+             self._last_obs_tensor = x
+ 
+-        return dict(self.actions[idx])
++        action = dict(self.actions[idx])
++        # Closed-loop memory-trust signal (a learning-layer mechanism, not a
++        # tuned constant): the DQN only picks the F/CR centre; here we ALSO
++        # decide how much to trust the SHADE success-history memory this
++        # generation, as a function of the observed trajectory.
++        #   * stagnating (stall_frac high)  -> trust history LESS (low blend):
++        #     the history reflects a basin we already exhausted, so let the
++        #     controller's fresh centre (and the F/CR noise) explore.
++        #   * late, still improving (progress high, stall low) -> trust history
++        #     MORE (high blend) to exploit the winning F/CR pattern.
++        stall_frac = float(np.clip(float(observation.get('stall', 0.0))
++                                   / max(1.0, float(observation.get('stall_limit', 1.0))),
++                                   0.0, 1.0))
++        progress = float(np.clip(float(observation.get('evals', 0.0))
++                                / max(1.0, float(observation.get('max_evals', 1.0))),
++                                0.0, 1.0))
++        action['mem_blend'] = float(np.clip(0.85 - 0.55 * stall_frac - 0.15 * progress,
++                                            0.05, 0.95))
++        return action
+ 
+     def store_reward(self, reward: float, next_observation: Dict[str, Any], done: bool):
+         """Store a complete transition (obs, action, reward, next_obs, done) in the replay buffer.
+@@ -224,10 +246,15 @@ class DiscreteDQNController(ParamController):
+             done
+         )
+ 
++        # New transitions enter with the current max priority so they are seen
++        # at least once (standard PER warm-start rule).
++        new_pri = max(self.priorities) if self.priorities else 1.0
+         if len(self.replay_buffer) < self.buffer_capacity:
+             self.replay_buffer.append(transition)
++            self.priorities.append(new_pri)
+         else:
+             self.replay_buffer[self.buffer_pos] = transition
++            self.priorities[self.buffer_pos] = new_pri
+             self.buffer_pos = (self.buffer_pos + 1) % self.buffer_capacity
+ 
+         self.step_count += 1
+@@ -239,14 +266,39 @@ class DiscreteDQNController(ParamController):
+             self.loss_history.append(loss)
+ 
+     def _train_step(self) -> float:
+-        """Perform one DQN training step on a batch from the replay buffer.
+-        
+-        Minimizes TD loss: L(theta) = E[(Q_theta(s,a) - y)^2]
+-        where y = R + gamma * (1 - done) * max_a' Q_theta-(s', a')
++        """One DQN update with prioritized replay + a Double-DQN target.
++
++        Two mechanism changes over vanilla DQN, both aimed at the recorded
++        finding that the RL signal on the DE hyperparameters is sparse:
++          * Prioritized experience replay samples transitions proportional to
++            |TD error|^alpha, corrected by importance-sampling weights so the
++            gradient stays unbiased.  Rare, high-improvement transitions (the
++            only informative ones on f16) are therefore replayed far more often
++            than they occur -- standard uniform replay buries them.
++          * Double-DQN: the ONLINE net selects a', the TARGET net evaluates it.
++            Vanilla max-over-target over-estimates and makes the controller too
++            optimistic about an action class, adding noise to the F/CR choice.
+         """
+-        batch = self.rng.choice(len(self.replay_buffer), self.batch_size, replace=False).tolist()
+-        batch = [self.replay_buffer[i] for i in batch]
+-
++        n = len(self.replay_buffer)
++        if n < self.batch_size:
++            return 0.0
++
++        # ---- prioritized sampling ---------------------------------------------
++        pri = np.asarray(self.priorities, dtype=np.float64)
++        if pri.size != n or not np.all(np.isfinite(pri)):
++            pri = np.ones(n, dtype=np.float64)
++        pub = np.power(np.maximum(pri, 1e-6), self.per_alpha)
++        pub = pub / pub.sum()
++        idxs = self.rng.choice(n, self.batch_size, p=pub).tolist()
++
++        # beta anneals towards 1.0 as training proceeds.
++        beta = float(min(1.0, self.per_beta + self.step_count * 1e-5))
++        p_sel = np.array([pub[i] for i in idxs], dtype=np.float64)
++        is_w = np.power(n * p_sel, -beta)
++        is_w = is_w / (is_w.max() + 1e-12)
++        is_w_t = torch.tensor(is_w, dtype=torch.float32, device=self.device)
++
++        batch = [self.replay_buffer[i] for i in idxs]
+         obs_b = torch.stack([t[0] for t in batch])
+         act_b = torch.tensor([t[1] for t in batch], dtype=torch.long, device=self.device)
+         rew_b = torch.tensor([t[2] for t in batch], dtype=torch.float32, device=self.device)
+@@ -257,16 +309,25 @@ class DiscreteDQNController(ParamController):
+         q_sa = q_values.gather(1, act_b.unsqueeze(1)).squeeze(1)
+ 
+         with torch.no_grad():
+-            q_next = self.target_net(next_b)
+-            q_next_max = q_next.max(1)[0]
+-            target = rew_b + self.gamma * (1.0 - done_b) * q_next_max
+-
+-        loss = F.mse_loss(q_sa, target)
++            # Double-DQN target: online net picks the action, target net scores it.
++            next_online = self.net(next_b)
++            next_actions = next_online.argmax(1, keepdim=True)
++            q_next = self.target_net(next_b).gather(1, next_actions).squeeze(1)
++            target = rew_b + self.gamma * (1.0 - done_b) * q_next
++
++        td_err = (q_sa - target).detach()
++        # Weighted MSE by importance-sampling correction.
++        loss = torch.mean(is_w_t * (q_sa - target) ** 2)
+         self.optimizer.zero_grad()
+         loss.backward()
+         torch.nn.utils.clip_grad_norm_(self.net.parameters(), self.max_grad_norm)
+         self.optimizer.step()
+ 
++        # Update priorities from the fresh TD error.
++        new_pri = (td_err.abs().cpu().numpy() + 1e-6)
++        for i, p in zip(idxs, new_pri):
++            self.priorities[i] = float(p)
++
+         # Epsilon decays once per training update
+         self.epsilon = max(self.epsilon_end, self.epsilon * self.epsilon_decay)
+ 
+@@ -274,7 +335,7 @@ class DiscreteDQNController(ParamController):
+         if self.step_count % self.target_update_freq == 0:
+             self.target_net.load_state_dict(self.net.state_dict())
+ 
+-        return loss.item()
++        return float(loss.item())
+ 
+     def reset_loss(self):
+         """Reset the cumulative loss and the sweep return for a new sweep."""
+diff --git a/metabbo/shade_core.py b/metabbo/shade_core.py
+index 95782d2..6b0f97d 100644
+--- a/metabbo/shade_core.py
++++ b/metabbo/shade_core.py
+@@ -108,8 +108,16 @@ class ShadeOptimizer:
+ 
+         pop_init = int(self.pop_size)
+         pop_size = pop_init
+-        polish_budget = int(min(max(2 * self.dim, 0.02 * self.max_evals),
+-                                0.05 * self.max_evals))
++        # Budget ALLOCATION, not a constant tweak: the terminal local search now
++        # gets a real share of `max_evals` (default 18%, clamped to 30%) instead
++        # of 2-4%.  The recorded validate split says f16 (rotated rugged
++        # Weierstrass) is the only unsaturated problem, and a 2-4% covariance
++        # estimator never had enough evals to learn its valley axes.  The share
++        # is reserved UPFRONT so the DE phase cannot eat the polish budget.
++        polish_frac = float(self.params.get('polish_frac', 0.18))
++        polish_frac = float(min(0.30, max(0.0, polish_frac)))
++        polish_budget = int(max(2 * self.dim, polish_frac * self.max_evals))
++        polish_budget = max(0, min(polish_budget, self.max_evals - pop_size))
+         search_limit = max(pop_size, self.max_evals - polish_budget)
+ 
+         pop = rng.uniform(lb, ub, (pop_size, self.dim))
+@@ -159,6 +167,13 @@ class ShadeOptimizer:
+             prev_gbest_f = gbest_f
+             F_base = float(np.clip(params.get('F', self.F), 0.05, 1.2))
+             CR_base = float(np.clip(params.get('CR', self.CR), 0.0, 1.0))
++            # Per-generation trust between the SHADE success-history memory and
++            # the controller's raw F/CR centre.  Read every generation (was
++            # fixed at init) so a learned policy can shift the EXPLOIT<->EXPLORE
++            # balance itself: high blend -> follow the winning history (exploit),
++            # low blend -> trust the controller's fresh centre (explore).
++            blend = float(np.clip(params.get('mem_blend', self.params.get('mem_blend', 0.7)),
++                                  0.0, 1.0))
+ 
+             p_n = max(2, int(np.ceil(p_best_frac * pop_size)))
+             p_idx = np.argsort(fitness)[:p_n]
+@@ -249,16 +264,38 @@ class ShadeOptimizer:
+ 
+             if stall >= stall_limit and evals < search_limit - pop_size:
+                 restarts += 1
+-                sigma = self.restart_scale * (0.5 ** restarts)
++                # Dual-mode restart (a mechanism, not a constant): the recorded
++                # validate split says f16 is rotated + rugged, so a sequence of
++                # SHRINKING re-seeds around the incumbent only ever re-visits
++                # the basin already found and leaves the polish phase to clean
++                # up a merely-ok local minimum.  Alternate instead:
++                #   odd  restart -> GLOBAL re-seed across the whole box (explore
++                #                  a brand-new basin, away from the incumbent)
++                #   even restart -> LOCAL re-seed around the incumbent (exploit
++                #                  the best valley found so far)
++                # Every restart keeps the elite quarter so the incumbent can
++                # never be lost.  This is the explore/exploit budget split that
++                # findings.md H7/H9 point at.
++                mode_global = (restarts % 2 == 1)
+                 keep = max(2, int(np.ceil(0.25 * pop_size)))
+                 order = np.argsort(fitness)[:keep]
+                 keep_set = set(int(k) for k in order)
+                 for k in range(pop_size):
+                     if k in keep_set or evals >= search_limit:
+                         continue
+-                    pop[k] = self._reflect(gbest + sigma * span * rng.randn(self.dim))
++                    if mode_global:
++                        pop[k] = self._reflect(rng.uniform(lb, ub))
++                    else:
++                        sigma = self.restart_scale * (0.5 ** (restarts // 2))
++                        pop[k] = self._reflect(gbest + sigma * span * rng.randn(self.dim))
+                     fitness[k] = self._eval(problem, pop[k])
+                     evals += 1
++                # Reset the SHADE memories after a global jump so old, basin-
++                # specific F/CR statistics do not bias the fresh basin.
++                if mode_global:
++                    mem_F[:] = 0.5
++                    mem_CR[:] = 0.5
++                    archive = []
+                 stall = 0
+ 
+         gbest, gbest_f, evals = self._terminal_polish(
+@@ -278,46 +315,123 @@ class ShadeOptimizer:
+         return gbest.tolist(), self.stats
+ 
+     # --------------------------------------------------------- terminal polish
+-    def _terminal_polish(self, problem, gbest, gbest_f, evals, rng, span):
+-        """Accept-only local polish: (1+1)-ES with 1/5 step control, then a
+-        cheap coordinate pattern search.  Never accepts a worse point, so the
+-        score can only go up relative to the SHADE phase."""
+-        x = np.asarray(gbest, dtype=float).copy()
+-        f = float(gbest_f)
+-        sigma = 0.05 * span
+-        wins = 0
+-        trials = 0
+-        while evals < self.max_evals:
+-            y = self._reflect(x + sigma * rng.randn(self.dim))
+-            yf = self._eval(problem, y)
+-            evals += 1
+-            trials += 1
+-            if yf < f:
+-                x, f = y, float(yf)
+-                wins += 1
+-            if trials % (2 * self.dim) == 0:
+-                rate = wins / float(trials)
+-                sigma = sigma * (1.6 if rate > 0.2 else 0.6)
+-                sigma = np.maximum(sigma, 1e-12 * span)
+-                wins = 0
+-                trials = 0
+-
+-        # Coordinate pattern search with a shrinking step (cheap, derivative-free).
++    def _cma_polish(self, problem, x0, f0, budget, rng, span):
++        """Accept-only full-covariance (mu, mu_w, lambda) CMA-ES.
++
++        Why this matters: the recorded validate split says f16 (rotated, rugged
++        Weierstrass) is the ONLY unsaturated problem.  It is non-separable, so
++        the old (1+1)-ES / axis pattern search moved along coordinate axes only
++        and crawls there.  A covariance estimator learns the actual valley axes
++        and makes the reserved polish budget pay off.  Strictly accept-only: the
++        returned objective is never worse than f0.
++        """
++        dim = self.dim
++        span = np.where(np.asarray(span, dtype=float) > 0, span, 1.0)
++        span_mean = float(np.mean(span)) or 1.0
++        x = np.asarray(x0, dtype=float).copy()
++        f_best = float(f0)
++        used = 0
++        budget = int(budget)
++        if budget <= 0 or x.ndim != 1 or not np.isfinite(f_best):
++            return x, f_best, used
++
++        lam = int(max(4, min(4 + int(3.0 * np.log(dim)), 2 * dim + 10)))
++        mu = max(1, lam // 2)
++        w = np.log(mu + 0.5) - np.log(np.arange(1, mu + 1.0))
++        w = w / np.sum(w)
++        mueff = 1.0 / float(np.sum(w * w))
++
++        cc = (4.0 + mueff / dim) / (dim + 4.0 + 2.0 * mueff / dim)
++        cs = (mueff + 2.0) / (dim + mueff + 5.0)
++        damps = (1.0 + 2.0 * max(0.0, np.sqrt((mueff - 1.0) / (dim + 1.0)) - 1.0)
++                 + cs)
++        ccov = 2.0 / ((dim + 1.3) ** 2 + mueff)
++        chi_n = np.sqrt(dim) * (1.0 - 1.0 / (4.0 * dim) + 1.0 / (21.0 * dim * dim))
++
++        m = x.copy()
++        sigma = 0.1 * span_mean
++        C = np.eye(dim)
++        p_c = np.zeros(dim)
++        p_s = np.zeros(dim)
++        gen = 0
++
++        while used < budget:
++            gen += 1
++            vals, B = np.linalg.eigh(C)
++            vals = np.clip(vals, 1e-20, None)
++            D = np.sqrt(vals)
++            # Sample lambda candidates around m with covariance sigma^2*C
++            z = rng.randn(lam, dim)
++            y = (z * D) @ B.T
++            arx = m + sigma * y
++            n_take = min(lam, budget - used)
++            arf = np.full(lam, np.inf)
++            for k in range(n_take):
++                arx[k] = self._reflect(arx[k])
++                v = self._eval(problem, arx[k])
++                used += 1
++                if not np.isfinite(v):
++                    continue
++                arf[k] = float(v)
++                if arf[k] < f_best:
++                    f_best = float(arf[k])
++                    x = arx[k].copy()
++            if n_take < lam:
++                break
++            order = np.argsort(arf)
++            if not np.isfinite(arf[order[0]]):
++                break
++
++            sel_y = y[order[:mu]]
++            m_old = m
++            m = m_old + sigma * np.sum(w[:, None] * sel_y, axis=0)
++            y_w = (m - m_old) / sigma
++            # C^{-1/2} y_w via eigen-basis
++            Cinv_yw = B @ ((B.T @ y_w) / D)
++
++            p_s = ((1.0 - cs) * p_s
++                   + np.sqrt(cs * (2.0 - cs) * mueff) * Cinv_yw)
++            sigma = float(sigma * np.exp((cs / damps)
++                                        * (np.linalg.norm(p_s) / chi_n - 1.0)))
++            sigma = max(sigma, 1e-12 * span_mean)
++
++            hsig = 1.0
++            if (np.linalg.norm(p_s) / np.sqrt(max(1e-12, 1.0 - (1.0 - cs) ** (2 * gen))
++                    )) >= (1.4 + 2.0 / (dim + 1.0)) * chi_n:
++                hsig = 0.0
++            p_c = ((1.0 - cc) * p_c
++                   + hsig * np.sqrt(cc * (2.0 - cc) * mueff) * y_w)
++
++            rank_mu = np.tensordot(w, sel_y[:, :, None] * sel_y[:, None, :], axes=(0, 0))
++            C = ((1.0 - ccov) * C
++                 + ccov * (np.outer(p_c, p_c) / mueff
++                           + (1.0 - 1.0 / mueff) * rank_mu)
++                 + (1.0 - hsig) * cc * (2.0 - cc) * C)
++            C = 0.5 * (C + C.T)
++
++        return x, f_best, used
++
++    def _coordinate_sweep(self, problem, x0, f0, budget, rng, span):
++        """Accept-only multi-scale axis search, used as the cheap tail after CMA."""
++        x = np.asarray(x0, dtype=float).copy()
++        f = float(f0)
++        used = 0
+         step = 0.02 * span
+-        while evals < self.max_evals:
++        budget = int(budget)
++        while used < budget:
+             improved = False
+             for j in range(self.dim):
+-                if evals >= self.max_evals:
++                if used >= budget:
+                     break
+                 base = x[j]
+                 for sign in (1.0, -1.0):
+-                    if evals >= self.max_evals:
++                    if used >= budget:
+                         break
+                     z = x.copy()
+                     z[j] = base + sign * step[j]
+                     z = self._reflect(z)
+                     zf = self._eval(problem, z)
+-                    evals += 1
++                    used += 1
+                     if zf < f:
+                         x, f = z, float(zf)
+                         improved = True
+@@ -326,6 +440,37 @@ class ShadeOptimizer:
+                 step = step * 0.5
+                 if float(np.max(step)) < 1e-10 * float(np.max(span)):
+                     break
+-        return x, f, evals
++        return x, f, used
++
++    def _terminal_polish(self, problem, gbest, gbest_f, evals, rng, span):
++        """Allocate the reserved terminal budget between a full-covariance
++        CMA-ES (handles rotated / non-separable valleys) and a cheap multi-scale
++        coordinate sweep (refines the lattice residue).  Both are accept-only,
++        so the score can only go up relative to the SHADE phase.
++        """
++        remaining = self.max_evals - evals
++        if remaining <= 0:
++            return gbest, gbest_f, evals
++
++        cma_share = float(self.params.get('cma_share', 0.75))
++        cma_share = float(min(1.0, max(0.0, cma_share)))
++        cma_budget = int(max(self.dim, cma_share * remaining))
++        cma_budget = min(cma_budget, remaining)
++
++        x, f, used = self._cma_polish(
++            problem, gbest, gbest_f, cma_budget, rng, span)
++        evals += used
++        if np.isfinite(f) and f < gbest_f:
++            gbest_f, gbest = float(f), np.asarray(x, dtype=float)
++
++        rem = self.max_evals - evals
++        if rem > 0:
++            x2, f2, used2 = self._coordinate_sweep(
++                problem, gbest, gbest_f, rem, rng, span)
++            evals += used2
++            if np.isfinite(f2) and f2 < gbest_f:
++                gbest_f, gbest = float(f2), np.asarray(x2, dtype=float)
++
++        return gbest, gbest_f, evals
+ 
+ 

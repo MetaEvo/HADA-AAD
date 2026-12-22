@@ -1,0 +1,13 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 7e8b8e6..4c8ad78 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -240,6 +240,8 @@ class DEOptimizer:
+                     if rng.random() < CR_i or j == j_rand:
+                         trial[j] = mutant[j]
+ 
++
++
+                 # Boundary handling: reflection (keeps search inside the box
+                 # without collapsing mass onto the boundary like clipping).
+                 for j in range(self.dim):

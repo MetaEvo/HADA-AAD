@@ -1,0 +1,270 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index a0bbda6..e34c693 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -62,13 +62,102 @@ class DEOptimizer:
+         self.F = float(self.params.get('F', 0.5))
+         self.CR = float(self.params.get('CR', 0.5))
+ 
++    def _pattern_search(self, problem, x0, f0, budget, rng):
++        """Coordinate pattern search used as a light local refinement.
++
++        Only accepted improvements are kept, so the incumbent can never get
++        worse; the step is halved whenever a full sweep fails.
++        """
++        lb = self.lower_bounds
++        ub = self.upper_bounds
++        span = ub - lb
++        x = np.asarray(x0, dtype=float).copy()
++        f_best = float(f0)
++        step = 0.1 * span
++        used = 0
++        while used < budget and np.max(step) > 1e-6 * max(1.0, float(np.max(span))):
++            improved_round = False
++            for d in rng.permutation(self.dim):
++                if used >= budget:
++                    break
++                for sign in (1.0, -1.0):
++                    if used >= budget:
++                        break
++                    cand = x.copy()
++                    cand[d] = cand[d] + sign * step[d]
++                    cand = np.clip(cand, lb, ub)
++                    cand_f = evaluate_problem(problem, cand)
++                    used += 1
++                    if cand_f < f_best:
++                        x = cand
++                        f_best = float(cand_f)
++                        improved_round = True
++                        break
++            if not improved_round:
++                step = step * 0.5
++        return x, f_best, used
++
++    def _restart_population(self, problem, pop, fitness, gbest, gbest_f, evals,
++                            search_limit, rng, pop_size):
++        """Elitist multi-start: keep the best individuals, re-seed the rest.
++
++        Used when the DE stagnates on a multimodal / multi-funnel problem. The
++        population shrinks so later stages spend more generations refining the
++        incumbent, which is the standard way to escape a wrong funnel.
++        """
++        lb = self.lower_bounds
++        ub = self.upper_bounds
++        span = ub - lb
++
++        new_size = max(10, int(pop_size * 0.75))
++        order = np.argsort(fitness)
++        elite_n = max(1, new_size // 4)
++
++        new_pop = rng.uniform(lb, ub, (new_size, self.dim))
++        new_fit = np.full(new_size, np.inf)
++        # incumbent is always kept as the first individual
++        new_pop[0] = gbest.copy()
++        new_fit[0] = gbest_f
++        k = 1
++        for idx in order[:elite_n]:
++            if k >= new_size:
++                break
++            new_pop[k] = pop[idx].copy()
++            new_fit[k] = fitness[idx]
++            k += 1
++        for idx in range(k, new_size):
++            if evals >= search_limit:
++                break
++            if rng.random() < 0.5:
++                cand = gbest + rng.randn(self.dim) * 0.2 * span
++            else:
++                cand = rng.uniform(lb, ub, self.dim)
++            cand = np.clip(cand, lb, ub)
++            new_pop[idx] = cand
++            new_fit[idx] = evaluate_problem(problem, cand)
++            evals += 1
++
++        best_i = int(np.argmin(new_fit))
++        if np.isfinite(new_fit[best_i]) and new_fit[best_i] < gbest_f:
++            gbest_f = float(new_fit[best_i])
++            gbest = new_pop[best_i].copy()
++        return new_pop, new_fit, new_size, gbest, gbest_f, evals
++
++
+     def optimize(self, problem, x0=None, train=True, seed=None) -> Tuple[list, Dict[str, Any]]:
+         if self.controller is not None:
+             self.controller.reset({'dim': self.dim, 'lower': self.lower_bounds, 'upper': self.upper_bounds, 'max_evals': self.max_evals})
+ 
+-        pop_size = self.pop_size
+         lb = self.lower_bounds
+         ub = self.upper_bounds
++        span = ub - lb
++
++        pop_size = int(self.pop_size)
++        # Slice of the evaluation budget reserved for a final local polish.
++        polish_budget = int(min(max(2 * self.dim, 0.05 * self.max_evals),
++                                0.12 * self.max_evals))
++        search_limit = max(pop_size, self.max_evals - polish_budget)
++        stall = 0
+         
+         effective_seed = seed if seed is not None else SEED
+         rng = np.random.RandomState(effective_seed)
+@@ -95,16 +184,20 @@ class DEOptimizer:
+         initial_population_positions = pop.copy()
+         initial_population_fitness = fitness.copy()
+ 
++        # Stagnation window (in generations without a gbest improvement).
++        stall_limit = max(8, int(30 * self.dim / max(1, pop_size)) + 6)
++
+         # Main loop
+         iteration = 0
+         done = False
+-        
+-        while not done:
++
++        while not done and evals < search_limit:
+             iteration += 1
+             params = dict(self.params)
+             if self.controller is not None:
+-                obs = {'iteration': iteration, 'evals': evals, 'gbest_f': gbest_f, 
+-                       'initial_gbest_f': initial_gbest_f, 'max_evals': self.max_evals}
++                obs = {'iteration': iteration, 'evals': evals, 'gbest_f': gbest_f,
++                       'initial_gbest_f': initial_gbest_f, 'max_evals': self.max_evals,
++                       'stall': stall, 'stall_limit': stall_limit}
+                 step_params = self.controller.step(obs)
+                 if isinstance(step_params, dict):
+                     params.update(step_params)
+@@ -137,12 +230,12 @@ class DEOptimizer:
+             
+             # Evaluate trial vectors
+             for i in range(pop_size):
+-                if evals >= self.max_evals:
++                if evals >= search_limit:
+                     done = True
+                     break
+                 trial_f = evaluate_problem(problem, new_pop[i])
+                 evals += 1
+-                
++
+                 # Greedy selection
+                 if trial_f < fitness[i]:
+                     pop[i] = new_pop[i].copy()
+@@ -150,19 +243,45 @@ class DEOptimizer:
+                     if trial_f < gbest_f:
+                         gbest_f = trial_f
+                         gbest = new_pop[i].copy()
+-            
++                        stall = 0
++
++            stall += 1
++
+             # Compute reward: 1 if improved, 0 otherwise
+             improved = 1.0 if gbest_f < prev_gbest_f else 0.0
+-            
++
+             # Store transition in controller's replay buffer (only during training)
+             if self.controller is not None and train:
+-                next_obs = {'iteration': iteration, 'evals': evals, 'gbest_f': gbest_f, 
+-                           'initial_gbest_f': initial_gbest_f, 'max_evals': self.max_evals}
+-                done = (evals >= self.max_evals)
++                next_obs = {'iteration': iteration, 'evals': evals, 'gbest_f': gbest_f,
++                           'initial_gbest_f': initial_gbest_f, 'max_evals': self.max_evals,
++                           'stall': stall, 'stall_limit': stall_limit}
++                is_done = evals >= search_limit
+                 if hasattr(self.controller, 'store_reward'):
+-                    self.controller.store_reward(improved, next_obs, done)
+-            
+-            done = (evals >= self.max_evals)
++                    self.controller.store_reward(improved, next_obs, is_done)
++
++            # Stagnation restart: escape a wrong funnel.
++            if (stall >= stall_limit and evals < search_limit
++                    and pop_size > 10):
++                pop, fitness, pop_size, gbest, gbest_f, evals = self._restart_population(
++                    problem, pop, fitness, gbest, gbest_f, evals, search_limit,
++                    rng, pop_size)
++                stall = 0
++                stall_limit = max(8, int(30 * self.dim / max(1, pop_size)) + 6)
++
++            if evals >= search_limit:
++                done = True
++
++        # Final light coordinate pattern search on the incumbent.
++        if polish_budget > 0 and evals < self.max_evals:
++            remaining = self.max_evals - evals
++            budget = int(min(remaining, polish_budget))
++            if budget > 0:
++                new_gbest, new_gbest_f, used = self._pattern_search(
++                    problem, gbest, gbest_f, budget, rng)
++                evals += used
++                if np.isfinite(new_gbest_f) and new_gbest_f < gbest_f:
++                    gbest_f = float(new_gbest_f)
++                    gbest = np.asarray(new_gbest, dtype=float)
+ 
+         self.stats = {
+             'gbest': gbest.tolist(),
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index 264b98e..b56927c 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -73,7 +73,7 @@ class DiscreteDQNController(ParamController):
+         F ∈ {0.1, 0.325, 0.55, 0.775, 1.0}
+         CR ∈ {0.0, 0.25, 0.5, 0.75, 1.0}
+     """
+-    def __init__(self, model_path: str = None, obs_dim: int = 3, bins: int = 5,
++    def __init__(self, model_path: str = None, obs_dim: int = 5, bins: int = 5,
+                 device: str = 'cpu', training: bool = False, update_freq: int = 10,
+                 buffer_capacity: int = 1000, batch_size: int = 64,
+                 lr: float = 1e-4, gamma: float = 0.99, target_update_freq: int = 50,
+@@ -169,7 +169,20 @@ class DiscreteDQNController(ParamController):
+         # Normalized best fitness: tanh(log10(1+|f|)*sign(f)/10)
+         gbest_f_norm = float(np.tanh(np.log10(1 + abs(gbest_f)) * np.sign(gbest_f) / 10.0))
+         
+-        obs = [progress, rel_improve, gbest_f_norm]
++        # Extra context the controller needs to distinguish "stuck on a wrong
++        # basin" from "still descending": how long since the last improvement
++        # and how much of the initial-to-current gap remains.
++        stall = float(observation.get('stall', 0.0))
++        stall_limit = float(observation.get('stall_limit', max(1.0, stall + 1.0)))
++        stall_frac = float(min(1.0, stall / max(1.0, stall_limit)))
++
++        if np.isfinite(init_f) and np.isfinite(gbest_f):
++            gap = abs(init_f - gbest_f)
++            gap_norm = float(np.tanh(np.log1p(gap) / 10.0))
++        else:
++            gap_norm = 0.0
++
++        obs = [progress, rel_improve, gbest_f_norm, stall_frac, gap_norm]
+         net_dtype = self.net.fc1.weight.dtype
+         return torch.tensor(obs, dtype=net_dtype, device=self.device)
+ 
+@@ -287,4 +300,29 @@ class DiscreteDQNController(ParamController):
+         torch.save(self.net.state_dict(), path)
+ 
+     def load(self, path: str):
+-        self.net.load_state_dict(torch.load(path, map_location=self.device))
+\ No newline at end of file
++        """Load weights, tolerating a checkpoint with a different input width.
++
++        The observation vector gained two components (stagnation fraction and
++        remaining-gap), so an older checkpoint has a mismatched first layer.
++        Rather than crash we keep the fresh input layer and load everything
++        else, which preserves whatever the previous controller learned about
++        action values.
++        """
++        if not os.path.exists(path):
++            return
++        try:
++            state = torch.load(path, map_location=self.device)
++        except Exception:
++            return
++        if not isinstance(state, dict):
++            return
++        own = self.net.state_dict()
++        compatible = {}
++        for k, v in state.items():
++            if k in own and hasattr(v, 'shape') and tuple(v.shape) == tuple(own[k].shape):
++                compatible[k] = v
++        if compatible:
++            own.update(compatible)
++            self.net.load_state_dict(own)
++            if getattr(self, 'target_net', None) is not None:
++                self.target_net.load_state_dict(self.net.state_dict())
+\ No newline at end of file

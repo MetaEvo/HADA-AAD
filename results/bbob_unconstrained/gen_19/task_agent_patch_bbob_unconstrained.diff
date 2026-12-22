@@ -1,0 +1,363 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 1655469..258dbaf 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -66,22 +66,64 @@ class DEOptimizer:
+         self.pop_size = swarm_size if swarm_size is not None else max(10, 5 * self.dim)
+         self.F = float(self.params.get('F', 0.5))
+         self.CR = float(self.params.get('CR', 0.5))
+-
+-    def _pattern_search(self, problem, x0, f0, budget, rng):
+-        """Coordinate pattern search used as a light local refinement.
+-
+-        Only accepted improvements are kept, so the incumbent can never get
+-        worse; the step is halved whenever a full sweep fails.
++        # Scale the last terminal polish left off at (consumed by the pattern
++        # search so it does not repeat the coarse levels the ES resolved).
++        self.last_es_sigma = None
++
++    def _pattern_search(self, problem, x0, f0, budget, rng, step0=None):
++        """Fine-start multi-scale pattern search with rotation probes.
++
++        The shipped polish started at 0.05-0.1 of the box span and floored at
++        1e-6 of it, so it spent most of its budget on scales the incumbent had
++        already resolved and then stopped an order of magnitude short of the
++        digits that decide a narrow-basin score (Weierstrass). Here the start
++        scale is 0.02 of the span (or whatever the preceding ES stage reached),
++        the floor is 1e-11 of the span, and every scale level also tries one
++        randomized direction pair, because BBOB search spaces are rotated and
++        the useful descent direction is not on a coordinate axis. Two
++        consecutive failed levels are required before the step is halved, so a
++        productive fine level is exploited a little longer. Only accepted
++        improvements are kept, so the incumbent can never get worse.
+         """
+         lb = self.lower_bounds
+         ub = self.upper_bounds
+-        span = ub - lb
++        span = np.where(ub > lb, ub - lb, 1.0)
++        span_max = float(np.max(span))
+         x = np.asarray(x0, dtype=float).copy()
+         f_best = float(f0)
+-        step = 0.1 * span
++        floor = 1.0e-11 * max(1.0, span_max)
++        if step0 is None or not np.isfinite(float(step0)) or float(step0) <= 0.0:
++            start = 0.02 * span_max
++        else:
++            start = float(np.clip(float(step0), floor, 0.02 * span_max))
++        step = span * (start / span_max)
+         used = 0
+-        while used < budget and np.max(step) > 1e-6 * max(1.0, float(np.max(span))):
++        last_good = None
++        while used < budget and float(np.max(step)) > floor:
++            x_prev = x.copy()
++            f_prev = f_best
+             improved_round = False
++            base = float(np.mean(step))
++            # (a) Pattern move along the last accepted direction, Hooke-Jeeves
++            # style. Two cheap evaluations ride a productive descent line
++            # instead of paying a full coordinate sweep at the same scale, and
++            # a productive line is revisited before the step is coarsened.
++            if last_good is not None and base > floor:
++                for _ in range(2):
++                    if used >= budget:
++                        break
++                    cand = np.clip(x + last_good, lb, ub)
++                    if np.allclose(cand, x):
++                        break
++                    cand_f = evaluate_problem(problem, cand)
++                    used += 1
++                    if cand_f < f_best:
++                        x = cand
++                        f_best = float(cand_f)
++                        improved_round = True
++                    else:
++                        break
++            # (b) Coordinate probes at the current scale (local refinement).
+             for d in rng.permutation(self.dim):
+                 if used >= budget:
+                     break
+@@ -98,6 +140,39 @@ class DEOptimizer:
+                         f_best = float(cand_f)
+                         improved_round = True
+                         break
++            if used >= budget:
++                break
++            # (c) Rotation probes: BBOB search spaces are rotated, so the useful
++            # descent direction is generally not on a coordinate axis.
++            if base > floor:
++                for sign in (1.0, -1.0):
++                    if used >= budget:
++                        break
++                    direction = rng.randn(self.dim)
++                    nrm = float(np.linalg.norm(direction))
++                    if nrm <= 0.0:
++                        continue
++                    cand = np.clip(x + sign * base * (direction / nrm), lb, ub)
++                    cand_f = evaluate_problem(problem, cand)
++                    used += 1
++                    if cand_f < f_best:
++                        x = cand
++                        f_best = float(cand_f)
++                        improved_round = True
++                        break
++            if f_best < f_prev:
++                # Remember (bounded) net displacement as the next pattern move.
++                delta = x - x_prev
++                nrm = float(np.linalg.norm(delta))
++                lim = 2.0 * max(base, floor)
++                if nrm > 0.0 and lim > 0.0:
++                    last_good = delta * min(1.0, lim / nrm)
++                else:
++                    last_good = None
++            else:
++                last_good = None
++            # A productive scale is kept; only a fruitless full round is halved,
++            # so the search reaches the deep floor that narrow basins require.
+             if not improved_round:
+                 step = step * 0.5
+         return x, f_best, used
+@@ -114,22 +189,34 @@ class DEOptimizer:
+         x[high] = ub[high] - (x[high] - ub[high]) % span[high]
+         return np.clip(x, lb, ub)
+ 
+-    def _es_polish(self, problem, x, f, budget, rng):
+-        """Accept-only (1+1)-ES with 1/5 success step control.
++    def _es_polish(self, problem, x, f, budget, rng, sigma0=None):
++        """Accept-only single-sample (1+1)-ES with 1/5 success step control.
+ 
+         Cheap, derivative free and never accepts a worse point, so it can only
+-        improve the incumbent. Useful on narrow global basins (Weierstrass).
++        improve the incumbent. Useful on narrow global basins (Weierstrass), but
++        only if it starts at a scale the incumbent has not already resolved:
++        the shipped 0.05*span start burned evaluations on coarse steps, so this
++        stage starts at 0.01*span and stops early (~1e-10*span) to hand the
++        remainder of the polish budget to the pattern search. The final sigma is
++        reported back so the next stage resumes at the right resolution.
++        Single-sample on purpose: a mirrored/antithetic pair costs two
++        evaluations per adaptation window and was a measured regression.
+         """
+         lb = self.lower_bounds
+         ub = self.upper_bounds
+         span = np.where(ub > lb, ub - lb, 1.0)
++        span_max = float(np.max(span))
+         x = np.asarray(x, dtype=float).copy()
+         f = float(f)
+-        sigma = 0.05 * span
++        sigma_floor = 1.0e-10 * max(1.0, span_max)
++        if sigma0 is None or not np.isfinite(float(sigma0)) or float(sigma0) <= 0.0:
++            sigma = span * (0.01 * span_max / span_max)
++        else:
++            sigma = np.maximum(np.full(self.dim, float(sigma0)), 1.0e-12 * span)
+         wins = 0
+         trials = 0
+         used = 0
+-        while used < budget:
++        while used < budget and float(np.max(sigma)) > sigma_floor:
+             y = self._reflect(x + sigma * rng.randn(self.dim))
+             yf = evaluate_problem(problem, y)
+             used += 1
+@@ -143,7 +230,7 @@ class DEOptimizer:
+                 sigma = np.maximum(sigma, 1.0e-12 * span)
+                 wins = 0
+                 trials = 0
+-        return x, f, used
++        return x, f, used, float(np.max(sigma))
+ 
+ 
+     def _restart_population(self, problem, pop, fitness, gbest, gbest_f, evals,
+@@ -428,11 +515,12 @@ class DEOptimizer:
+         # Terminal polish: an accept-only (1+1)-ES first (small basin
+         # refinement on Weierstrass), then a coordinate pattern search. Both
+         # never accept a worse point, so the score cannot go down.
++        es_sigma = None
+         if evals < self.max_evals:
+             remaining = self.max_evals - evals
+-            es_budget = int(min(remaining, 0.6 * polish_budget)) if polish_budget > 0 else 0
++            es_budget = int(min(remaining, 0.5 * polish_budget)) if polish_budget > 0 else 0
+             if es_budget > 0:
+-                new_gbest, new_gbest_f, used = self._es_polish(
++                new_gbest, new_gbest_f, used, es_sigma = self._es_polish(
+                     problem, gbest, gbest_f, es_budget, rng)
+                 evals += used
+                 if np.isfinite(new_gbest_f) and new_gbest_f < gbest_f:
+@@ -443,12 +531,23 @@ class DEOptimizer:
+             budget = int(min(remaining, polish_budget))
+             if budget > 0:
+                 new_gbest, new_gbest_f, used = self._pattern_search(
+-                    problem, gbest, gbest_f, budget, rng)
++                    problem, gbest, gbest_f, budget, rng, step0=es_sigma)
+                 evals += used
+                 if np.isfinite(new_gbest_f) and new_gbest_f < gbest_f:
+                     gbest_f = float(new_gbest_f)
+                     gbest = np.asarray(new_gbest, dtype=float)
+ 
++        # The learning layer accumulates n-step returns; the trailing partial
++        # window must be committed or the last few generations (the ones that
++        # contain the terminal polish) get no credit signal. Guarded and
++        # training-only, so evaluation can never be affected.
++        if train and self.controller is not None:
++            try:
++                if hasattr(self.controller, 'flush_pending'):
++                    self.controller.flush_pending()
++            except Exception:
++                pass
++
+         self.stats = {
+             'gbest': gbest.tolist(),
+             'gbest_f': float(gbest_f),
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index b56927c..c85c373 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -79,7 +79,7 @@ class DiscreteDQNController(ParamController):
+                 lr: float = 1e-4, gamma: float = 0.99, target_update_freq: int = 50,
+                 max_grad_norm: float = 1.0, epsilon_start: float = 1.0,
+                 epsilon_end: float = 0.05, epsilon_decay: float = 0.999,
+-                seed: int = None):
++                seed: int = None, n_step: int = 3):
+         self.device = torch.device(device)
+         self.obs_dim = obs_dim
+         self.bins = int(bins)
+@@ -130,6 +130,13 @@ class DiscreteDQNController(ParamController):
+             self.buffer_capacity = buffer_capacity
+             self.replay_buffer = []
+             self.buffer_pos = 0
++            # n-step returns: a DE generation's effect on the global best is
++            # usually visible only after a few generations, so a 1-step TD
++            # target under-credits the action that actually caused the jump.
++            # Collapsing `n_step` consecutive shaped rewards into one target
++            # propagates that credit without changing the observation width.
++            self.n_step = max(1, int(n_step))
++            self._pending = []
+ 
+         if model_path and not training:
+             self.load(model_path)
+@@ -218,28 +225,46 @@ class DiscreteDQNController(ParamController):
+         if not self.training:
+             return
+ 
++        if getattr(self, '_last_obs_tensor', None) is None:
++            return
++
+         next_obs_tensor = self._obs_to_tensor(next_observation)
+-        transition = (
+-            self._last_obs_tensor.clone(),
+-            self._last_action_idx,
+-            reward,
+-            next_obs_tensor.clone(),
+-            done
++        self._pending.append(
++            (self._last_obs_tensor.clone(), self._last_action_idx, float(reward),
++             next_obs_tensor.clone(), bool(done))
+         )
+ 
+-        if len(self.replay_buffer) < self.buffer_capacity:
+-            self.replay_buffer.append(transition)
+-        else:
+-            self.replay_buffer[self.buffer_pos] = transition
+-            self.buffer_pos = (self.buffer_pos + 1) % self.buffer_capacity
+-
+-        self.step_count += 1
+-
+-        # Train every update_freq steps
+-        if self.step_count % self.update_freq == 0 and len(self.replay_buffer) >= self.batch_size:
+-            loss = self._train_step()
+-            self.total_loss += loss
+-            self.loss_history.append(loss)
++        # Emit the oldest pending transition once its n-step return is known (or
++        # the episode ended). The emitted transition keeps the OLDEST state and
++        # action but the accumulated discounted reward and the LATEST successor,
++        # so credit from a jump several generations later reaches the action
++        # that caused it.
++        while self._pending:
++            if len(self._pending) < self.n_step and not self._pending[-1][4]:
++                break
++            ret = 0.0
++            disc = 1.0
++            for tr in self._pending:
++                ret += disc * tr[2]
++                disc *= self.gamma
++                if tr[4]:
++                    break
++            last = self._pending[-1]
++            head = self._pending[0]
++            transition = (head[0], head[1], ret, last[3], last[4], float(disc))
++            if len(self.replay_buffer) < self.buffer_capacity:
++                self.replay_buffer.append(transition)
++            else:
++                self.replay_buffer[self.buffer_pos] = transition
++                self.buffer_pos = (self.buffer_pos + 1) % self.buffer_capacity
++            self._pending.pop(0)
++            self.step_count += 1
++
++            # Train every update_freq emitted transitions
++            if self.step_count % self.update_freq == 0 and len(self.replay_buffer) >= self.batch_size:
++                loss = self._train_step()
++                self.total_loss += loss
++                self.loss_history.append(loss)
+ 
+     def _train_step(self) -> float:
+         """Perform one DQN training step on a batch from the replay buffer.
+@@ -255,14 +280,25 @@ class DiscreteDQNController(ParamController):
+         rew_b = torch.tensor([t[2] for t in batch], dtype=torch.float32, device=self.device)
+         next_b = torch.stack([t[3] for t in batch])
+         done_b = torch.tensor([t[4] for t in batch], dtype=torch.float32, device=self.device)
++        # n-step targets carry their own bootstrap discount (gamma^k); the
++        # buffer is created fresh each run, so 5-tuples cannot appear here, but
++        # the guard keeps an externally built buffer safe too.
++        boot_b = torch.tensor(
++            [(t[5] if len(t) > 5 else self.gamma) for t in batch],
++            dtype=torch.float32, device=self.device)
+ 
+         q_values = self.net(obs_b)
+         q_sa = q_values.gather(1, act_b.unsqueeze(1)).squeeze(1)
+ 
++        # Double-DQN style action selection from the online net and value from
++        # the target net: the shaped reward is noisy, so the plain max over the
++        # target net would amplify maximisation bias. The bootstrap discount is
++        # gamma^k for the k-step collapsed transition stored in the buffer.
+         with torch.no_grad():
+             q_next = self.target_net(next_b)
+-            q_next_max = q_next.max(1)[0]
+-            target = rew_b + self.gamma * (1.0 - done_b) * q_next_max
++            a_next = self.net(next_b).argmax(1)
++            q_next_sel = q_next.gather(1, a_next.unsqueeze(1)).squeeze(1)
++            target = rew_b + boot_b * (1.0 - done_b) * q_next_sel
+ 
+         loss = F.mse_loss(q_sa, target)
+         self.optimizer.zero_grad()
+@@ -299,6 +335,34 @@ class DiscreteDQNController(ParamController):
+     def save(self, path: str):
+         torch.save(self.net.state_dict(), path)
+ 
++    def flush_pending(self):
++        """Emit any trailing partial n-step transitions at the end of a sweep.
++
++        Without this the last `n_step - 1` rewards of a run never enter the
++        replay buffer, so the final generations (where the polish happens) get
++        no credit signal at all.
++        """
++        if not getattr(self, 'training', False) or not getattr(self, '_pending', None):
++            return
++        while self._pending:
++            ret = 0.0
++            disc = 1.0
++            for tr in self._pending:
++                ret += disc * tr[2]
++                disc *= self.gamma
++                if tr[4]:
++                    break
++            last = self._pending[-1]
++            head = self._pending[0]
++            transition = (head[0], head[1], ret, last[3], last[4], float(disc))
++            if len(self.replay_buffer) < self.buffer_capacity:
++                self.replay_buffer.append(transition)
++            else:
++                self.replay_buffer[self.buffer_pos] = transition
++                self.buffer_pos = (self.buffer_pos + 1) % self.buffer_capacity
++            self._pending.pop(0)
++            self.step_count += 1
++
+     def load(self, path: str):
+         """Load weights, tolerating a checkpoint with a different input width.
+ 

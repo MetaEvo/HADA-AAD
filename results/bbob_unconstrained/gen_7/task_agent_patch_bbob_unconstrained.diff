@@ -1,0 +1,231 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 7e8b8e6..8025ae3 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -143,6 +143,16 @@ class DEOptimizer:
+             gbest = new_pop[best_i].copy()
+         return new_pop, new_fit, new_size, gbest, gbest_f, evals
+ 
++    def _archive_add(self, archive, x, archive_max, rng):
++        """Add a replaced parent to the bounded external archive.
++
++        The archive feeds the second difference vector of the SHADE mutation so
++        that diversity is not lost when LPSR shrinks the population.
++        """
++        archive.append(np.asarray(x, dtype=float).copy())
++        if len(archive) > archive_max:
++            del archive[rng.randint(len(archive))]
++
+ 
+     def optimize(self, problem, x0=None, train=True, seed=None) -> Tuple[list, Dict[str, Any]]:
+         if self.controller is not None:
+@@ -154,9 +164,12 @@ class DEOptimizer:
+         span_safe = np.where(span > 0, span, 1.0)
+ 
+         pop_size = int(self.pop_size)
+-        # Slice of the evaluation budget reserved for a final local polish.
+-        polish_budget = int(min(max(2 * self.dim, 0.05 * self.max_evals),
+-                                0.12 * self.max_evals))
++        pop_init = int(pop_size)
++        # Thin terminal coordinate tail: 4% of budget. Powell-style multi-stage
++        # polish was measured to steal DE budget on f10/f15 (findings.md), so the
++        # tail stays cheap and the DE keeps the bulk of the budget.
++        polish_budget = int(min(max(2 * self.dim, 0.02 * self.max_evals),
++                                0.04 * self.max_evals))
+         search_limit = max(pop_size, self.max_evals - polish_budget)
+         stall = 0
+         
+@@ -185,6 +198,18 @@ class DEOptimizer:
+         initial_population_positions = pop.copy()
+         initial_population_fitness = fitness.copy()
+ 
++        # SHADE success-history memory for per-individual F/CR. The controller
++        # still sets the centre (F_base/CR_base); these memories refine F/CR
++        # per individual and are the mechanism a single scalar action cannot
++        # express on the 1e6-condition ellipsoids (f4/f7/f10).
++        H = 8
++        mem_F = np.full(H, 0.5)
++        mem_CR = np.full(H, 0.5)
++        mem_pos = 0
++        archive = []
++        archive_max = int(pop_init)
++        p_best_frac = float(self.params.get('p_best', 0.1))
++
+         # Stagnation window (in generations without a gbest improvement).
+         stall_limit = max(8, int(30 * self.dim / max(1, pop_size)) + 6)
+ 
+@@ -195,49 +220,72 @@ class DEOptimizer:
+         while not done and evals < search_limit:
+             iteration += 1
+             params = dict(self.params)
++            pop_frac = float(pop_size) / max(1.0, float(pop_init))
+             if self.controller is not None:
+                 obs = {'iteration': iteration, 'evals': evals, 'gbest_f': gbest_f,
+                        'initial_gbest_f': initial_gbest_f, 'max_evals': self.max_evals,
+-                       'stall': stall, 'stall_limit': stall_limit}
++                       'stall': stall, 'stall_limit': stall_limit,
++                       'pop_frac': pop_frac}
+                 step_params = self.controller.step(obs)
+                 if isinstance(step_params, dict):
+                     params.update(step_params)
+ 
+             prev_gbest_f = gbest_f
+ 
+-            # Global (best/1) parameters + per-individual dithering, so the
+-            # controller value is a centre rather than a single rigid setting.
++            # Controller sets the CENTRE (F_base/CR_base); SHADE memory adapts
++            # each individual around it. The 5x5 action grid is unchanged.
+             F_base = float(np.clip(params.get('F', self.F), 0.05, 1.2))
+             CR_base = float(np.clip(params.get('CR', self.CR), 0.0, 1.0))
+ 
++            # current-to-pbest ranking set (top p% of the population).
++            p_n = max(2, int(np.ceil(p_best_frac * pop_size)))
++            p_idx = np.argsort(fitness)[:p_n]
++
++            S_F = []
++            S_CR = []
++            S_df = []
++
+             for i in range(pop_size):
+                 if evals >= search_limit:
+                     done = True
+                     break
+ 
+-                # jitter around the controller value (dithering)
+-                F_i = float(np.clip(F_base + 0.1 * rng.randn(), 0.05, 1.2))
+-                CR_i = float(np.clip(CR_base + 0.1 * rng.randn(), 0.0, 1.0))
+-
+-                # select indices: current-to-best style base when CR is high
+-                candidates = [idx for idx in range(pop_size) if idx != i]
+-                if len(candidates) < 3:
+-                    indices = list(range(pop_size))
++                # SHADE: sample F from Cauchy(mem_F, 0.1) / CR from normal(mem_CR,
++                # 0.1), then blend lightly toward the controller centre so the
++                # learned policy still steers the search autonomously.
++                F_mem = float(mem_F[mem_pos])
++                CR_mem = float(mem_CR[mem_pos])
++                cauchy = F_mem + 0.1 * np.tan(np.pi * (rng.rand() - 0.5))
++                F_samp = np.clip(cauchy, 0.05, 1.2)
++                if not np.isfinite(F_samp):
++                    F_samp = F_mem
++                F_i = float(np.clip(0.7 * F_samp + 0.3 * F_base, 0.05, 1.2))
++                CR_i = float(np.clip(0.7 * (CR_mem + 0.1 * rng.randn())
++                                     + 0.3 * CR_base, 0.0, 1.0))
++
++                # current-to-pbest/1: v = x_i + F(x_pbest - x_i) + F(x_r1 - x_r2)
++                pb = int(p_idx[rng.randint(p_n)])
++                # r1 from population excluding i; r2 from pop+archive.
++                r1 = rng.randint(pop_size)
++                while r1 == i and pop_size > 1:
++                    r1 = rng.randint(pop_size)
++                pool_n = pop_size + len(archive)
++                if pool_n > 1:
++                    r2 = rng.randint(pool_n)
++                    j = 0
++                    while (r2 == i or r2 == r1) and j < 20:
++                        r2 = rng.randint(pool_n)
++                        j += 1
++                    x_r2 = pop[r2] if r2 < pop_size else archive[r2 - pop_size]
+                 else:
+-                    indices = rng.choice(candidates, size=3, replace=False)
+-                b, c = pop[indices[1]], pop[indices[2]]
+-
+-                # mixed mutation: best/1 and current/1 mixed by a coin flip
+-                if rng.random() < 0.5:
+-                    base = gbest
+-                else:
+-                    base = pop[indices[0]]
+-                mutant = base + F_i * (b - c)
++                    x_r2 = gbest
++                mutant = (pop[i] + F_i * (pop[pb] - pop[i])
++                          + F_i * (pop[r1] - x_r2))
+ 
+                 trial = pop[i].copy()
+                 j_rand = rng.randint(0, self.dim)
+                 for j in range(self.dim):
+-                    if rng.random() < CR_i or j == j_rand:
++                    if rng.rand() < CR_i or j == j_rand:
+                         trial[j] = mutant[j]
+ 
+                 # Boundary handling: reflection (keeps search inside the box
+@@ -253,6 +301,11 @@ class DEOptimizer:
+                 evals += 1
+ 
+                 if trial_f < fitness[i]:
++                    df = fitness[i] - trial_f
++                    S_F.append(F_i)
++                    S_CR.append(CR_i)
++                    S_df.append(df)
++                    self._archive_add(archive, pop[i], archive_max, rng)
+                     pop[i] = trial
+                     fitness[i] = trial_f
+                     if trial_f < gbest_f:
+@@ -260,6 +313,31 @@ class DEOptimizer:
+                         gbest = trial.copy()
+                         stall = 0
+ 
++            # Success-history memory update (weighted Lehmer mean), so F/CR
++            # learned on this generation seed the next one.
++            if len(S_F) > 0:
++                w = np.asarray(S_df, dtype=float)
++                w = w / w.sum() if w.sum() > 0 else np.ones(len(w)) / len(w)
++                sF = np.asarray(S_F, dtype=float)
++                sCR = np.asarray(S_CR, dtype=float)
++                mean_F = float(np.sum(w * sF * sF) / max(1e-12, np.sum(w * sF)))
++                mean_CR = float(np.sum(w * sCR * sCR) / max(1e-12, np.sum(w * sCR)))
++                mem_F[mem_pos] = np.clip(mean_F, 0.05, 1.2)
++                mem_CR[mem_pos] = np.clip(mean_CR, 0.0, 1.0)
++                mem_pos = (mem_pos + 1) % H
++
++            # L-SHADE linear population size reduction: large early diversity,
++            # small late population to spend the tail of the budget exploiting.
++            pop_min = max(4, int(np.ceil(pop_init / 8.0)))
++            frac_done = float(evals) / max(1.0, float(search_limit))
++            target_size = int(round((pop_min - pop_init) * frac_done + pop_init))
++            target_size = max(pop_min, min(pop_init, target_size))
++            if target_size < pop_size:
++                order = np.argsort(fitness)[:target_size]
++                pop = pop[order].copy()
++                fitness = fitness[order].copy()
++                pop_size = target_size
++
+             stall += 1
+ 
+             # Shaped reward: relative progress towards the incumbent, so a
+@@ -276,7 +354,8 @@ class DEOptimizer:
+             if self.controller is not None and train:
+                 next_obs = {'iteration': iteration, 'evals': evals, 'gbest_f': gbest_f,
+                            'initial_gbest_f': initial_gbest_f, 'max_evals': self.max_evals,
+-                           'stall': stall, 'stall_limit': stall_limit}
++                           'stall': stall, 'stall_limit': stall_limit,
++                           'pop_frac': float(pop_size) / max(1.0, float(pop_init))}
+                 is_done = evals >= search_limit
+                 if hasattr(self.controller, 'store_reward'):
+                     self.controller.store_reward(improved, next_obs, is_done)
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index b56927c..2fa8e9d 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -73,7 +73,7 @@ class DiscreteDQNController(ParamController):
+         F ∈ {0.1, 0.325, 0.55, 0.775, 1.0}
+         CR ∈ {0.0, 0.25, 0.5, 0.75, 1.0}
+     """
+-    def __init__(self, model_path: str = None, obs_dim: int = 5, bins: int = 5,
++    def __init__(self, model_path: str = None, obs_dim: int = 6, bins: int = 5,
+                 device: str = 'cpu', training: bool = False, update_freq: int = 10,
+                 buffer_capacity: int = 1000, batch_size: int = 64,
+                 lr: float = 1e-4, gamma: float = 0.99, target_update_freq: int = 50,
+@@ -182,7 +182,12 @@ class DiscreteDQNController(ParamController):
+         else:
+             gap_norm = 0.0
+ 
+-        obs = [progress, rel_improve, gbest_f_norm, stall_frac, gap_norm]
++        # Population fraction lets the controller distinguish explore (1.0,
++        # large LPSR population) from exploit (small late population).
++        pop_frac = float(observation.get('pop_frac', 1.0))
++        pop_frac = float(max(0.0, min(1.0, pop_frac)))
++
++        obs = [progress, rel_improve, gbest_f_norm, stall_frac, gap_norm, pop_frac]
+         net_dtype = self.net.fc1.weight.dtype
+         return torch.tensor(obs, dtype=net_dtype, device=self.device)
+ 

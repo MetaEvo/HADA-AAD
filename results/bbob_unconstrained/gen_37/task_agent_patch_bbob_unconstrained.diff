@@ -1,0 +1,163 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 1655469..0311f84 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -146,6 +146,71 @@ class DEOptimizer:
+         return x, f, used
+ 
+ 
++    def _multistart_polish(self, problem, gbest, gbest_f, evals, rng, budget):
++        """Independent multi-start basin hopping on the leftover budget.
++
++        The single accept-only polish started from the SHADE incumbent can only
++        refine the basin SHADE already converged into, which is exactly the
++        failure mode on the latticed/multi-funnel problems (Rastrigin f3/f4/f15,
++        Weierstrass f16). Here a handful of INDEPENDENT uniformly sampled starts
++        each run a large-step (1+1)-ES with 1/5-rule decay, and only the overall
++        winner is kept. Every acceptance is strict, so the incumbent can never
++        get worse.
++        """
++        lb = self.lower_bounds
++        ub = self.upper_bounds
++        span = np.where(ub > lb, ub - lb, 1.0)
++        best_x = np.asarray(gbest, dtype=float).copy()
++        best_f = float(gbest_f)
++        budget = int(budget)
++        if budget <= 0:
++            return best_x, best_f, evals
++        ends = evals + budget
++        # Prefer several short independent hops over one long walk: each start
++        # probes a different basin of a latticed problem.
++        n_starts = int(max(2, min(6, budget // (2 * self.dim))))
++        chunk = max(self.dim + 1, budget // max(1, n_starts))
++        for _ in range(n_starts):
++            if evals >= ends:
++                break
++            x = lb + rng.random_sample(self.dim) * span
++            x = self._reflect(x)
++            f = evaluate_problem(problem, x)
++            evals += 1
++            if not np.isfinite(f):
++                continue
++            sigma = 0.30 * span
++            wins = 0
++            trials = 0
++            no_win = 0
++            deadline = min(ends, evals + chunk - 1)
++            while evals < deadline:
++                y = self._reflect(x + sigma * rng.randn(self.dim))
++                yf = evaluate_problem(problem, y)
++                evals += 1
++                trials += 1
++                if np.isfinite(yf) and yf < f:
++                    x, f = y, float(yf)
++                    wins += 1
++                    no_win = 0
++                if trials % (2 * self.dim) == 0:
++                    rate = wins / float(trials)
++                    sigma = sigma * (1.6 if rate > 0.2 else 0.6)
++                    sigma = np.maximum(sigma, 1e-12 * span)
++                    sigma = np.minimum(sigma, 0.5 * span)
++                    if wins == 0:
++                        no_win += 1
++                    wins = 0
++                    trials = 0
++                    if no_win >= 2:
++                        sigma = np.minimum(0.5 * span, sigma * 2.5)
++                        no_win = 0
++            if np.isfinite(f) and f < best_f:
++                best_x = np.asarray(x, dtype=float).copy()
++                best_f = float(f)
++        return best_x, best_f, evals
++
++
+     def _restart_population(self, problem, pop, fitness, gbest, gbest_f, evals,
+                             search_limit, rng, pop_size):
+         """Elitist multi-start: keep the best individuals, re-seed the rest.
+@@ -262,9 +327,15 @@ class DEOptimizer:
+                        'initial_gbest_f': initial_gbest_f, 'max_evals': self.max_evals,
+                        'stall': stall, 'stall_limit': stall_limit,
+                        'pop_frac': float(pop_size) / max(1.0, float(pop_init))}
+-                step_params = self.controller.step(obs)
+-                if isinstance(step_params, dict):
+-                    params.update(step_params)
++                # Any controller failure must fall back to the SHADE memory
++                # values, so the wired learning layer is never worse than the
++                # plain reference optimiser.
++                try:
++                    step_params = self.controller.step(obs)
++                    if isinstance(step_params, dict):
++                        params.update(step_params)
++                except Exception:
++                    pass
+ 
+             prev_gbest_f = gbest_f
+ 
+@@ -381,7 +452,10 @@ class DEOptimizer:
+                            'pop_frac': float(pop_size) / max(1.0, float(pop_init))}
+                 is_done = evals >= search_limit
+                 if hasattr(self.controller, 'store_reward'):
+-                    self.controller.store_reward(improved, next_obs, is_done)
++                    try:
++                        self.controller.store_reward(improved, next_obs, is_done)
++                    except Exception:
++                        pass
+ 
+             # Stagnation restart: escape a wrong funnel. The population is
+             # re-expanded and its F/CR memory reset so the new basin is searched
+@@ -428,6 +502,21 @@ class DEOptimizer:
+         # Terminal polish: an accept-only (1+1)-ES first (small basin
+         # refinement on Weierstrass), then a coordinate pattern search. Both
+         # never accept a worse point, so the score cannot go down.
++        if evals < self.max_evals:
++            remaining = self.max_evals - evals
++            # Independent multi-start basin hopping FIRST: on latticed
++            # multi-funnel problems the SHADE incumbent may sit in a worse cell
++            # and a polish locked to it cannot escape. Strictly accept-only.
++            ms_budget = int(min(remaining, 0.35 * polish_budget)) if polish_budget > 0 else 0
++            if ms_budget > 2 * self.dim:
++                try:
++                    new_gbest, new_gbest_f, evals = self._multistart_polish(
++                        problem, gbest, gbest_f, evals, rng, ms_budget)
++                    if np.isfinite(new_gbest_f) and new_gbest_f < gbest_f:
++                        gbest_f = float(new_gbest_f)
++                        gbest = np.asarray(new_gbest, dtype=float)
++                except Exception:
++                    pass
+         if evals < self.max_evals:
+             remaining = self.max_evals - evals
+             es_budget = int(min(remaining, 0.6 * polish_budget)) if polish_budget > 0 else 0
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index b56927c..e992bf9 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -161,10 +161,9 @@ class DiscreteDQNController(ParamController):
+                 (np.log(1 + abs(init_f)) - np.log(1 + abs(gbest_f))) / max(1.0, np.log(1 + abs(init_f)))
+             ))
+         else:
+-            raise ValueError(
+-                f"non-finite fitness in observation: initial_gbest_f={init_f}, "
+-                f"gbest_f={gbest_f}"
+-            )
++            # Never raise inside evaluation: a non-finite objective just yields
++            # a neutral improvement estimate so the search falls back to SHADE.
++            rel_improve = 0.0
+         
+         # Normalized best fitness: tanh(log10(1+|f|)*sign(f)/10)
+         gbest_f_norm = float(np.tanh(np.log10(1 + abs(gbest_f)) * np.sign(gbest_f) / 10.0))
+@@ -187,7 +186,14 @@ class DiscreteDQNController(ParamController):
+         return torch.tensor(obs, dtype=net_dtype, device=self.device)
+ 
+     def step(self, observation: Dict[str, Any]) -> Dict[str, float]:
+-        x = self._obs_to_tensor(observation)
++        try:
++            x = self._obs_to_tensor(observation)
++        except Exception:
++            # Fall back to a neutral observation / default DE parameters so a
++            # malformed observation can never crash the evaluation loop.
++            x = torch.zeros(self.obs_dim, dtype=self.net.fc1.weight.dtype,
++                            device=self.device)
++            return {'F': 0.5, 'CR': 0.5}
+ 
+         # Epsilon-greedy action selection (only in training mode)
+         if self.training and self.rng.random() < self.epsilon:

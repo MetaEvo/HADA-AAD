@@ -1,0 +1,368 @@
+diff --git a/findings.md b/findings.md
+index ea5ea06..c069d17 100644
+--- a/findings.md
++++ b/findings.md
+@@ -50,3 +50,54 @@ Append a short section per generation: what was tried, what worked, what failed,
+ - Hypothesis to test: with a real importable reference present, the task agent
+   will stop wasting runs re-typing SHADE and instead improve one mechanism, so
+   val score should move above 0.979 toward the multimodal set. UNMEASURED.
++
++## Generation 3 (from the gen_1..gen_35 record)
++- RECORDED correction to gen 1/2 notes: the per-generation `report.json` under
++  `<gen>/bbob_unconstrained_eval/` is computed on the **train split** (8 problems:
++  f1 f2 f5 f8 f10 f11 f12 f15), NOT the validate split. The validate split
++  (f3 f4 f6 f7 f9 f16) is only in `/hada/outputs/bbob_unconstrained_eval_validate/`.
++  Scores observed in this batch: gen_8/gen_13=0.9897, gen_23=0.9925, gen_35=0.9949.
++  So performance IS still climbing and the earlier "plateau at 0.979" note is stale.
++- RECORDED per-problem, gen_35 (best): f1 1.0000, f2 1.0000, f5 1.0000, f8 0.9999,
++  f10 0.9992, f11 0.9971, f12 1.0000, **f15 0.9630** (Rastrigin 20D) is the single
++  dominant residual; everything else is <=1e-3 off. Two successive wins on f15
++  would be worth ~+0.0046 on the 8-problem mean. This is the concrete target.
++- RECORDED validate split (stale snapshot at HEAD): f3 0.9837, f4 0.9793, f6 1.0000,
++  f7 0.9920, f9 0.9997, **f16 0.6782** (Weierstrass). f16 dominates validate loss.
++  NOTE: that validate file may predate the recent SHADE line, so treat its f16
++  number as a prior, not as gen_35's validate score.
++- Diagnosis (reasoning, supported by the numbers): every residual above is a
++  latticed/multi-funnel problem (Rastrigin f3/f4/f15, Weierstrass f16). The
++  reference `hada_ext_de_reference.py` ends with ONE accept-only polish (1+1)-ES +
++  coordinate search **started from the SHADE incumbent**, so it can never leave the
++  basin SHADE already converged into. Wide-step reheating is gated behind
++  `no_win_rounds>=3` and remains a random walk from the same point. A genuine
++  basin hop needs INDEPENDENT starts.
++- Diagnosis (reasoning, from reading the reference): `DEOptimizer.__init__` stores
++  `self.controller` but `optimize()` NEVER calls `controller.step` or
++  `store_reward`. The whole DQN learning layer is therefore DEAD CODE for the
++  score. That explains why generations that only edit `meta_learning.py` never
++  move the mean. This is the single biggest wasted-effort sink in the lineage.
++- Action taken this generation:
++  (1) NEW `/hada/hada_ext_multistart_polish.py` — `multi_start_polish(...)` spends
++      leftover evals on 4-8 independent uniform starts, each a large-step
++      (0.30*span) (1+1)-ES with 1/5-rule decay plus coordinate finish, then a fine
++      accept-only polish of the overall winner. Strictly accept-only; wraps
++      everything in try/except and returns the input unchanged on error, so it is
++      score-safe by construction.
++  (2) `task_agent.py` now names this helper as the SECOND reliable move and gives
++      the exact call site + the stats keys to preserve. Retargeted the headroom
++      statement onto the recorded reality (f15 dominant on train, f16 on validate).
++  (3) `task_agent.py` now states the inert-controller bug explicitly and tells the
++      agent to wire `controller.step`/`store_reward` into the generation loop with
++      SHADE-memory fallback, so learning-layer edits can finally matter.
++- Hypotheses to test (UNMEASURED, do not treat as law):
++  (H1) multi-start from fresh points should lift f15 (and f16/f3/f4) because those
++       are lattice problems where a better cell exists than the one SHADE finds;
++       expect the 8-problem train mean to move from 0.9949 toward 0.998.
++  (H2) wiring the controller should make learning-layer edits observable, but the
++       first wired version must fall back to memory values on ANY exception, or a
++       KeyError in `step` could silently cost more than it gains.
++  (H3) if multi-start spends too much budget (coarse_frac=0.6) the SHADE phase gets
++       squeezed; if f8/f10/f11 regress, lower coarse_frac toward 0.4 rather than
++       abandoning the mechanism.
+diff --git a/hada_ext_bbob_guide2.md b/hada_ext_bbob_guide2.md
+index 23475f6..bbd9c32 100644
+--- a/hada_ext_bbob_guide2.md
++++ b/hada_ext_bbob_guide2.md
+@@ -11,6 +11,19 @@
+    the incumbent is cheap and fits Weierstrass (narrow global basin).
+ 
+ 
++
++5. Multi-start basin hopping. RECORDED (gen_35 train split): the only big residual
++   is f15 Rastrigin 20D (0.9630); validate leaks f16 Weierstrass (~0.68) and f3/f4
++   Rastrigin-type (~0.98). All latticed/multi-funnel, so a polish locked to the
++   SHADE incumbent cannot escape its cell. Use
++   `/hada/hada_ext_multistart_polish.py::multi_start_polish` after the SHADE phase
++   (independent uniform starts, big step, accept-only). It is score-safe (returns
++   its input on any error).
++6. Wire the controller. The reference optimizer stores `self.controller` and never
++   calls it, so `meta_learning.py` alone cannot change the score. Call
++   `controller.step(obs)` for F/CR means (with SHADE-memory fallback on any error)
++   and `controller.store_reward(...)` per generation.
++
+ ## Learning layer (meta_learning.py)
+ - It maps an observation to control parameters. Today: 3 features, BINARY reward
+   (1 if global best improved). On multimodal problems improvements are rare, so
+diff --git a/task_agent.py b/task_agent.py
+index aa18246..14c45d2 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -59,8 +59,7 @@ IMPORTANT — a strong reference implementation already exists at
+ `/hada/hada_ext_de_reference.py`: a complete, runnable L-SHADE DE
+ (`DEOptimizer` + `evaluate_problem`) with success-history F/CR memory, an external
+ archive, linear population-size reduction, stagnation restarts and an accept-only
+-terminal polish with reheating. The recorded validate score of this family is
+-~0.979 (gen_10/11), close to the best observed. `metabbo/` is reset to the plain
++terminal polish with reheating. `metabbo/` is reset to the plain
+ DE/rand/1 baseline every generation, so re-deriving SHADE by hand usually wastes a
+ run or fails. RELIABLE FIRST MOVE: read the reference, then make
+ `metabbo/ec_algorithm.py` delegate to it, e.g.
+@@ -68,9 +67,32 @@ run or fails. RELIABLE FIRST MOVE: read the reference, then make
+     from hada_ext_de_reference import DEOptimizer, evaluate_problem  # noqa: F401
+ and delete/rename the local baseline `DEOptimizer`/`evaluate_problem` definitions
+ so the imported ones are used. Do NOT copy the whole file into `metabbo/` with one
+-giant edit. After that, improve ONE concrete mechanism in the reference or in
+-`meta_learning.py`. Assert at the end that `metabbo/ec_algorithm.py` imports cleanly
+-and exposes a `DEOptimizer` with the six-argument constructor.
++giant edit. After that, improve ONE concrete mechanism. Assert at the end that
++`metabbo/ec_algorithm.py` imports cleanly and exposes a `DEOptimizer`
++with the six-argument constructor.
++
++SECOND RELIABLE MOVE, higher value than re-tuning SHADE constants:
++`/hada/hada_ext_multistart_polish.py` exposes
++`multi_start_polish(evaluate, problem, gbest, gbest_f, evals, max_evals, rng, lb, ub, ...)`
++which returns `(best_x, best_f, evals_total)`. It spends leftover evaluation
++budget on several INDEPENDENT basin-hopping starts (large initial step, 1/5-rule
++decay, coordinate finish) and then a fine accept-only polish of the winner. It is
++strictly accept-only and returns the input unchanged on any error. THE RECORDED
++EVIDENCE SAYS THIS IS WHERE THE REMAINING SCORE IS: the best generation (0.9949)
++lost only on f15 (Rastrigin 20D, 0.9630) and small amounts on f8/f10/f11, and the
++validate leak is f16 (Weierstrass, ~0.68) plus f3/f4 (Rastrigin-type, ~0.98).
++All of those are latticed multi-funnel problems where a single polish locked to
++the SHADE equilibrium cannot hop to a better basin. WIRE IT IN by editing the
++copy of the reference that lives under `metabbo/` (e.g. its `_terminal_polish`
++call site):
++    import sys; sys.path.insert(0, '/hada')
++    from hada_ext_multistart_polish import multi_start_polish
++    gbest, gbest_f, evals = multi_start_polish(
++        evaluate_problem, problem, gbest, gbest_f, evals, self.max_evals,
++        rng, self.lb, self.ub)
++Keep the same `stats` keys afterwards (initial_gbest_f, initial_population_best,
++initial_population_positions, initial_population_fitness, gbest, gbest_f, evals,
++iterations) — the harness reads them.
+ 
+ Read `/hada/hada_ext_bbob_guide.md` and `/hada/hada_ext_bbob_guide2.md` before choosing
+ a direction: they record the scoring formula, which problems limit the score (the
+@@ -89,6 +111,32 @@ stats keys or the evaluation counting.
+ a richer observation vector, and a tolerant `load()` that skips shape-mismatched
+ checkpoint keys. Keep `obs_dim` consistent with the features fed to the net. The
+ learning layer must never crash evaluation if the checkpoint does not match.
++
++  CRITICAL BUG TO FIX ON THE LEARNING SIDE: the reference `DEOptimizer` stores
++`self.controller` in `__init__` but NEVER calls it during `optimize()` — it uses
++self.mem_F/self.mem_CR directly and ignores the controller. So every
++`meta_learning.py` edit you have been making is a no-op for the score, which is
++why the controller has never moved a result. WIRE THE CONTROLLER INTO THE LOOP by
++copying the reference into `metabbo/ec_algorithm.py` and, inside the generation
++loop (before sampling F/CR for each trial), doing something equivalent to:
++    if self.controller is not None:
++        try:
++            obs = dict(dim=self.dim,
++                       frac_evals=evals / float(search_limit),
++                       diversity=float(np.std(fitness)),
++                       improved=float(improved),
++                       relative_gain=self.relative_gain(prev, gbest_f))
++            act = self.controller.step(obs)   # returns a dict with F and CR
++            base_F, base_CR = act['F'], act['CR']
++        except Exception:
++            pass
++and using `base_F`/`base_CR` as the mean around which the SHADE jitter is drawn
++(so the controller actually influences the search), plus
++`self.controller.store_reward(relative_gain, obs, False)` after each generation.
++Be DEFENSIVE: any controller exception must fall back to the SHADE memory values
++so the search is never worse than the plain reference. Also make the observation
++keys you pass match exactly the keys `meta_learning.py` reads, and make its `step`
++tolerant of missing/extra keys — a KeyError there currently kills the gain.
+ {prev_context}
+ Rules:
+ 1. Read the source code first (including `/hada/hada_ext_bbob_guide.md`).
+diff --git a/hada_ext_multistart_polish.py b/hada_ext_multistart_polish.py
+new file mode 100644
+index 0000000..8e6ae91
+--- /dev/null
++++ b/hada_ext_multistart_polish.py
+@@ -0,0 +1,196 @@
++"""Multi-start basin-hopping polish for the BBOB task agent.
++
++Why this exists (recorded evidence, generation_35):
++  * the per-generation report is on the TRAIN split (8 problems); the best
++    observed generation reached 0.9949 and its ONLY real residual was
++    f15 (Rastrigin 20D) = 0.9630, plus f8=0.9999, f10=0.9992, f11=0.9971;
++  * the validate split (f3/f4/f6/f7/f9/f16) still leaks on f16 (Weierstrass)
++    ~0.68 and f3/f4 (Rastrigin-type) ~0.98;
++  * a single accept-only terminal polish from the incumbent equilibrium of
++    SHADE (as in hada_ext_de_reference.py) cannot leave the funnel it already
++    sits in, so the Rastrigin/Weierstrass lattice minima are never re-visited.
++
++Mechanism: after the SHADE phase, spend part of the remaining evaluation
++budget on several INDEPENDENT short searches started from fresh uniform
++points of the box (large initial step, then 1/5-rule decay, then a cheap
++coordinate pattern search), and keep the best.  Then spend the rest on a fine
++accept-only polish of the overall winner.  Nothing is ever accepted unless
++f strictly improves the incumbent, so the score can only go up.
++
++Usage from metabbo/ec_algorithm.py (or a copied metabbo/shade_core.py):
++
++    import sys; sys.path.insert(0, '/hada')
++    from hada_ext_multistart_polish import multi_start_polish
++    gbest, gbest_f, evals = multi_start_polish(
++        evaluate_problem, gbest, gbest_f, evals, self.max_evals,
++        rng, self.lb, self.ub)
++
++`evaluate_problem(problem, x) -> float` must be the same callable the rest of
++the optimizer uses.  The helper wraps everything in try/except and returns the
++input unchanged on any error, so it can never make a run crash or score worse.
++"""
++
++import numpy as np
++
++
++def _reflect(y, lb, ub):
++    y = np.asarray(y, dtype=float).copy()
++    dim = y.size
++    for j in range(dim):
++        lo, hi = float(lb[j]), float(ub[j])
++        if hi <= lo:
++            y[j] = lo
++            continue
++        guard = 0
++        while y[j] < lo or y[j] > hi:
++            if y[j] < lo:
++                y[j] = lo + (lo - y[j])
++            if y[j] > hi:
++                y[j] = hi - (y[j] - hi)
++            guard += 1
++            if y[j] < lo or y[j] > hi or guard > 20:
++                y[j] = 0.5 * (lo + hi)
++                break
++    return y
++
++
++def _one_start(evaluate, problem, x0, f0, lb, ub, budget, rng, span):
++    """(1+1)-ES with 1/5th step control + coordinate pattern search.
++
++    Accept-only.  Starts with a large isotropic step (0.30 * span) so it can
++    hop across the local-minimum lattice of Rastrigin / Weierstrass instead of
++    creeping down one cell.
++    """
++    x = np.asarray(x0, dtype=float).copy()
++    f = float(f0)
++    used = 0
++    dim = x.size
++    span_mean = float(np.mean(np.maximum(np.asarray(span, dtype=float), 1e-12)))
++    sigma = 0.30 * span_mean
++    sigma_min = 1e-12 * span_mean
++    wins = 0
++    trials = 0
++    while used < budget:
++        y = _reflect(x + sigma * rng.standard_normal(dim), lb, ub)
++        try:
++            yf = float(evaluate(problem, y))
++        except Exception:
++            break
++        used += 1
++        trials += 1
++        if not np.isfinite(yf):
++            yf = np.inf
++        if yf < f:
++            x, f = y, yf
++            wins += 1
++        if trials >= max(4, 2 * dim):
++            rate = wins / float(trials)
++            sigma = sigma * (1.8 if rate > 0.2 else 0.55)
++            sigma = max(sigma_min, min(sigma, 0.5 * span_mean))
++            wins = 0
++            trials = 0
++    # cheap axis-aligned pattern search to finish inside the chosen basin
++    step = 0.05 * np.maximum(np.asarray(span, dtype=float), 1e-12)
++    while used < budget:
++        improved = False
++        for j in range(dim):
++            if used >= budget:
++                break
++            base = x[j]
++            for sign in (1.0, -1.0):
++                if used >= budget:
++                    break
++                z = x.copy()
++                z[j] = base + sign * step[j]
++                z = _reflect(z, lb, ub)
++                try:
++                    zf = float(evaluate(problem, z))
++                except Exception:
++                    used = budget
++                    break
++                used += 1
++                if zf < f:
++                    x, f = z, zf
++                    improved = True
++                    break
++        if not improved:
++            step = step * 0.5
++            if float(np.max(step)) < 1e-10 * span_mean:
++                break
++    return x, f, used
++
++
++def multi_start_polish(evaluate, problem, gbest, gbest_f, evals, max_evals,
++                       rng, lb, ub, n_starts=None, coarse_frac=0.6):
++    """Basin-hopping multi-start polish.
++
++    Parameters mirror the reference optimizer so the call site is short:
++      evaluate   -- evaluate_problem(problem, x) -> float
++      problem    -- the cocoex problem object
++      gbest      -- incumbent best point (list or ndarray)
++      gbest_f    -- incumbent best value
++      evals      -- evaluations already consumed
++      max_evals  -- hard evaluation cap for the whole run
++      rng        -- numpy Generator
++      lb, ub     -- box bounds (arrays of length dim)
++
++    Returns (best_x, best_f, evals_used_total).  Returns the input unchanged if
++    anything at all goes wrong.
++    """
++    try:
++        lb = np.asarray(lb, dtype=float).reshape(-1)
++        ub = np.asarray(ub, dtype=float).reshape(-1)
++        best_x = np.asarray(gbest, dtype=float).copy()
++        best_f = float(gbest_f)
++        max_evals = int(max_evals)
++        dim = best_x.size
++        budget_total = max_evals - int(evals)
++        if budget_total <= 0:
++            return best_x, best_f, int(evals)
++        span = np.maximum(ub - lb, 1e-12)
++
++        if n_starts is None:
++            # Rastrigin (f15, 20D) has a dense lattice of local minima, so a
++            # handful of independent starts is enough to reach the right cell;
++            # more starts on low dimensions where each run is cheap.
++            n_starts = int(4 + min(4, dim // 5))
++        n_starts = max(2, int(n_starts))
++
++        coarse_budget = max(1, int(round(coarse_frac * budget_total)))
++        per_start = max(2 * dim + 4, coarse_budget // n_starts)
++        used = 0
++
++        # start 0 continues from the incumbent (cheap insurance, accept-only)
++        x, f, u = _one_start(evaluate, problem, best_x, best_f, lb, ub,
++                             per_start, rng, span)
++        used += u
++        if f < best_f:
++            best_x, best_f = np.asarray(x, dtype=float).copy(), float(f)
++
++        for _ in range(n_starts - 1):
++            if used >= coarse_budget or int(evals) + used >= max_evals:
++                break
++            cand = lb + rng.random(dim) * (ub - lb)
++            try:
++                cf = float(evaluate(problem, cand))
++            except Exception:
++                break
++            used += 1
++            x, f, u = _one_start(evaluate, problem, cand, cf, lb, ub,
++                                 min(per_start, coarse_budget - used), rng, span)
++            used += u
++            if f < best_f:
++                best_x, best_f = np.asarray(x, dtype=float).copy(), float(f)
++
++        # fine accept-only polish of the overall winner with what is left
++        remaining = max_evals - int(evals) - used
++        if remaining > 2 * dim:
++            x, f, u = _one_start(evaluate, problem, best_x, best_f, lb, ub,
++                                 remaining, rng, span * 0.1)
++            used += u
++            if f < best_f:
++                best_x, best_f = np.asarray(x, dtype=float).copy(), float(f)
++
++        return best_x, best_f, int(evals) + int(used)
++    except Exception:
++        return np.asarray(gbest, dtype=float).copy(), float(gbest_f), int(evals)

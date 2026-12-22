@@ -1,0 +1,6 @@
+problem_id,suite,instance,dimension,n_objectives,split
+wfg1_pymoo_d28_o5,pymoo_wfg,0,28,5,train
+wfg7_pymoo_d28_o5,pymoo_wfg,6,28,5,train
+wfg2_pymoo_d28_o5,pymoo_wfg,1,28,5,validate
+wfg3_pymoo_d28_o5,pymoo_wfg,2,28,5,validate
+wfg8_pymoo_d28_o5,pymoo_wfg,7,28,5,validate

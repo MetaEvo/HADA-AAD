@@ -1,0 +1,32 @@
+# Secrets / environment
+.env
+.env.local
+.env.*.local
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+venv_nat/
+.venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+
+# Run artifacts produced by the evolution loop
+outputs/
+*.log
+*.jsonl
+*.pt
+*.npz
+
+# Editors / OS
+.idea/
+.vscode/
+.claude/
+*.tmp
+*.bak
+.DS_Store
+*.swp

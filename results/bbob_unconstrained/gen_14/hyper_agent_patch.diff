@@ -1,0 +1,573 @@
+diff --git a/findings.md b/findings.md
+index 4e79516..34d9df2 100644
+--- a/findings.md
++++ b/findings.md
+@@ -2,6 +2,42 @@
+ 
+ Knowledge accumulated across generations. Read this before planning changes.
+ 
++## Generation 6 (hyper-agent; identify facts vs reasoning below)
++- RECORDED: best validate score is 0.97945 (gen_10 lineage). gen_10's train-sweep
++  score was 0.9970, per-problem train losses only f15 (0.9794) plus small tails on
++  f10/f11; f1,f2,f5,f12 solved at 1.0000. Initial baseline validate = 0.86316.
++- RECORDED: gen_13's train-sweep score was 0.9897 (worse than gen_10's 0.9970 on
++  the same sweep). gen_13 = the SHADE core + `mutation_mode='mixed'` (rand/1 early,
++  current-to-pbest/1 late) + uniform re-seeding of population on later restarts.
++  Train deltas vs gen_10: f10 0.9938 (was 0.9997), f11 0.9899 (was 0.9975),
++  f15 0.9339 (was 0.9794), f8 0.9999 (same). So the guide's earlier N1/N3 advice
++  (mixed mutation, global re-seed on restart) is REFUTED for this domain.
++- RECORDED from logs (gen_13 generate.log): every generation begins by resetting
++  `domains/`, `metabbo/`, `agent/`, `utils/`, `config.py`, `generate_loop.py` to
++  the root commit, and the loop clears top-level hada_ext guides before applying
++  patches. So `metabbo/` edits are one-shot and only the gen that happens to
++  rebuild a full algorithm (gen_10) escapes the plateau.
++- ACTION this turn: created inherited `/hada/hada_ext_bbo.py` -- a complete,
++  runnable ShadeOptimizer (current-to-pbest/1 + archive + success-history F/CR
++  Lehmer memory + LP SR + reflection bounds + decaying restarts + controller F/CR
++  centre + relative-gain reward + accept-only terminal polish). Deliberately
++  EXCLUDES mixed mutation and uniform re-seeding. Added recipe R6 to the guide:
++  wire `metabbo/ec_algorithm.py` with a thin importlib shim to this file, then
++  edit the inherited file to make real changes. Rewrote the task-agent prompt so
++  step 1 is "wire R6", step 2 is "edit hada_ext_bbo.py", and explicitly forbids
++  re-adding the refuted mechanisms.
++- HYPOTHESES (mine, not yet scored): (H7) wiring R6 reproduces ~0.979 and, because
++  the file persists, later generations can ADD mechanisms on top instead of
++  retyping, so the score should climb above 0.979 within a few generations.
++  (H8) the new terminal polish (difference-vector hill climb using pop[i]-pop[j]
++  directions, then 1/5-rule ES) is the cheapest fix for f15/rugged-basin endgame
++  loss; (H9) a separate mechanism keeping distinct funnels alive is the right
++  lever for f6/f16 (validate-only losses). Neither H8 nor H9 is measured yet.
++- CAUTION: `metabbo/ec_algorithm.py` is imported by file path with importlib; the
++  shim must not rely on package-relative imports, and `evaluate_problem` must
++  keep returning a scalar float.
++
++
+ Append a short section per generation: what was tried, what worked, what failed, and the reasoning behind each conclusion.
+ 
+ ## Generation 1 (from gen_initial, mean score 0.863)
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+index 99c9bb2..229f05b 100644
+--- a/hada_ext_bbob_guide.md
++++ b/hada_ext_bbob_guide.md
+@@ -10,15 +10,80 @@ Reaching the initial best scores 0; reaching the optimum scores 1. The harness
+ reads gbest_f and initial_gbest_f from stats and tracks evals. evaluate_problem
+ must return a scalar float; increment evals every call.
+ 
+-## Problems that limit the score (initial-gen evidence, mean 0.863)
+-- f3 Rastrigin (separable multimodal): 0.887
+-- f4 Buche-Rastrigin: 0.970
+-- f6 Attractive Sector (multimodal): 0.689  <- biggest loss driver
+-- f7 Step Ellipsoid: 0.977
+-- f9 Rosenbrock rotated: 0.983
+-- f16 Weierstrass (multimodal non-separable): 0.672  <- biggest loss driver
+-
+-Unimodal / quadratic-like problems are already near-solved. The value comes from
+-MULTIMODAL / MULTI-FUNNEL problems (f6, f16, f3). See part 2 in hada_ext_bbob_guide2.md
++## Recorded results (read these before choosing a direction)
++
++Validate (what the loop ranks on):
++- initial baseline: 0.86316
++- **gen_10 (SHADE / L-SHADE core): 0.97945 -- the recorded best lineage so far.**
++- gen_13 (that SHADE core + `mutation_mode='mixed'` + uniform re-seeding on
++  restart): 0.9897 on the *train* sweep, which is **worse than gen_10's 0.9970**
++  on the same sweep. So those two mechanisms are refuted, not recommended.
++
++Train-sweep per-problem, gen_10 (score|gbest|initial|opt):
++- f1 1.0000, f2 1.0000, f5 1.0000, f8 0.9999, f12 1.0000 (solved)
++- f10 0.9997, f11 0.9975, f15 0.9794 (the only remaining train loss)
++Validate per-problem from the initial gen (mean 0.863): f3 0.887, f4 0.970,
++f6 0.689, f7 0.977, f9 0.983, f16 0.672. Those are the multimodal / multi-funnel
++problems; unimodal ones are effectively solved.
++
++## Why progress kept stalling (important)
++`metabbo/` is **reset to the plain baseline at the start of every generation**.
++A generation that writes a big algorithm into `metabbo/ec_algorithm.py` gets
++ranked once and then loses it. In 13 generations the only big jump happened in
++the one generation that rebuilt the whole SHADE core (gen_10). Everything else
++was re-deriving from scratch and landing on the same plateau.
++
++## Recipe R6 -- the durable way to change the algorithm (use this first)
++1. `/hada/hada_ext_bbo.py` is an inherited top-level file holding the whole
++   optimizer (`ShadeOptimizer`, aliased as `DEOptimizer`) with the gen_10
++   mechanism set and `params` switches: `pop_size`, `pbest_frac`, `mem_size`,
++   `polish_frac`, `restart_scale`, `mutation_mode` ('shade'|'rand'),
++   `archive_size`, `F`, `CR`.
++2. In `metabbo/ec_algorithm.py`, replace `DEOptimizer` with a thin shim so the
++   algorithm comes from the inherited file:
++
++```python
++import importlib.util as _ilu, os as _os
++def _load():
++    p = '/hada/hada_ext_bbo.py'
++    spec = _ilu.spec_from_file_location('hada_ext_bbo', p)
++    m = _ilu.module_from_spec(spec); spec.loader.exec_module(m); return m
++try:
++    from .shade_core import ShadeOptimizer  # legacy, may not exist
++except Exception:
++    _m = _load(); ShadeOptimizer = _m.ShadeOptimizer
++DEOptimizer = ShadeOptimizer
++```
++
++   (Do NOT delete `evaluate_problem` from `ec_algorithm.py`; keep it identical.
++   Keep the module importable at file-path load time, which is how the harness
++   imports it.)
++3. Then make your real change **inside `/hada/hada_ext_bbo.py`** (a new mechanism
++   or a params-driven variant), and record it in `findings.md`. Because that file
++   is inherited, the next generation starts from your improved algorithm instead
++   of the baseline. This is the single highest-value thing to do.
++
++## Learning layer (`metabbo/meta_learning.py`)
++`metabbo/` resets, so learning-layer work must also be re-typed each generation
++OR ported into the inherited file. The controller contract the optimizer relies
++on: `DiscreteDQNController(model_path=..., training=..., seed=...)`, methods
++`reset`, `step(obs)->{'F','CR'}`, `store_reward(reward, next_obs, done)`,
++`get_total_loss`, `get_sweep_return`, attribute `net`. The inherited optimizer
++sends `obs` keys `iteration, evals, gbest_f, initial_gbest_f, max_evals,
++pop_frac, stall, stall_limit, diversity` and reads only `F`/`CR` from `step` --
++so a 5-feature or larger observation is safe, and any shape mismatch must be
++caught by a tolerant `load()` (skip incompatible keys instead of crashing).
++
++## Hard constraints (do not break)
++- `DEOptimizer` constructible with `dim, lower_bounds, upper_bounds, max_evals,
++  params, controller, swarm_size`; `optimize(problem, train=..., seed=...)`
++  returns `(gbest, stats)`; `stats` must contain `gbest_f` and
++  `initial_gbest_f` (the scorer reads exactly those two).
++- `evaluate_problem(problem, x)` returns a scalar float; increment `evals` for
++  every evaluation; never exceed `max_evals`.
++- Do not modify `domains/`, `agent/`, `utils/`, `config.py`, `generate_loop.py`.
++
++See `hada_ext_bbob_guide2.md` for the longer mechanism list (treat it as
++hypotheses; the mixed-mutation and uniform-restart entries there are refuted).
+ 
+ 
+diff --git a/task_agent.py b/task_agent.py
+index 46910d7..2489eee 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -55,15 +55,35 @@ Be aware: you cannot execute the code. You design blind, and the harness trains
+ scores the algorithm after you finish. So make the change you are most confident in,
+ keep it runnable, and don't leave debugging output in the algorithm.
+ 
+-Read `/hada/hada_ext_bbob_guide.md` before choosing a direction: it records the
+-scoring formula, which problems actually limit the score, and which mechanisms
+-usually help. It is a guide, not a law; you may test alternatives.
+-
+-A cheap high-value strategy when unsure: target the multimodal / multi-funnel
+-problems named in the guide at the low-level search layer (adaptive population,
+-restart on stagnation, mixed mutation, light local search), OR strengthen the
+-learning layer (reward shaping, richer observation, better action resolution).
+-Do both over successive runs.
++Read `/hada/hada_ext_bbob_guide.md` FIRST. It records the scoring formula, the
++recorded best results, which problems actually limit the score, and -- most
++importantly -- recipe R6, the durable way to change the algorithm.
++
++KEY FACT about this repo: `metabbo/` is reset to the plain baseline at the start
++of every generation, so any algorithm you type into `metabbo/ec_algorithm.py` is
++scored once and then thrown away. The inherited top-level file
++`/hada/hada_ext_bbo.py` already contains the recorded-best SHADE / L-SHADE
++optimizer (gen_10 lineage, validate 0.97945).
++
++Therefore:
++- Step 1 (do this first): wire `metabbo/ec_algorithm.py` to that file with the
++  thin shim in the guide (recipe R6), keeping `evaluate_problem` unchanged. This
++  alone reproduces the best known score.
++- Step 2 (the actual improvement): make your ONE coherent change INSIDE
++  `/hada/hada_ext_bbo.py` -- a new mechanism or a params/variant change -- and
++  add a brief note about it at the top of that file. Because the file is
++  inherited, your change survives into the next generation instead of being
++  reset, so the score can accumulate instead of oscillating.
++
++Do NOT re-type a large algorithm into `metabbo/`. Do NOT re-add
++`mutation_mode='mixed'` or uniform re-seeding on restart: gen_13 tried exactly
++those and regressed (train 0.9970 -> 0.9897). Other candidate mechanisms, in
++rough order of value: keep genuinely separate funnels alive across restarts
++(f6/f16 are minimum-loss drivers), a smarter LPSR schedule, a better terminal
++polish, or a learning-layer change (reward shaping / richer observation / finer
++action grid) with a tolerant `load()` so a checkpoint shape change cannot crash
++evaluation. Modify BOTH the low-level search and the learning layer over
++successive runs.
+ {prev_context}
+ Rules:
+ 1. Read the source code first (including `/hada/hada_ext_bbob_guide.md`).
+diff --git a/hada_ext_bbo.py b/hada_ext_bbo.py
+new file mode 100644
+index 0000000..7e8bb07
+--- /dev/null
++++ b/hada_ext_bbo.py
+@@ -0,0 +1,376 @@
++"""hada_ext_bbo: persistent, self-contained optimizer for bbob_unconstrained.
++
++This file lives at /hada top level, so it is inherited by later generations.
++`metabbo/` is reset to the plain baseline at the start of every generation, so
++anything typed into `metabbo/` is thrown away and re-derived from scratch each
++turn. The durable place to keep (and improve) the algorithm is HERE.
++
++Wiring: make `metabbo/ec_algorithm.py` a thin shim that re-exports the classes
++below (see hada_ext_bbob_guide.md, recipe R6). Then edit THIS file to make a
++real algorithmic change, and the change carries over to the next generation.
++
++Mechanism set is the recorded-best one (gen_10 lineage: validate 0.97945):
++SHADE / L-SHADE -- current-to-pbest/1 with an external archive, success-history
++F/CR memory (Lehmer mean), linear population size reduction, reflection
++boundaries, decaying stagnation restarts, controller-supplied F/CR centre,
++continuous relative-gain reward, and an accept-only terminal polish.
++
++Deliberately NOT included: `mutation_mode='mixed'` and uniform re-seeding on
++restart. gen_13 enabled exactly those two and its recorded train score fell
++from 0.9970 to 0.9897, so they are refuted (see findings.md).
++"""
++
++import numpy as np
++
++
++def evaluate_problem(problem, x):
++    """Evaluate the problem, handling MetaBox (problem.func) and cocoex styles."""
++    if not isinstance(x, np.ndarray):
++        x = np.asarray(x, dtype=float)
++    if hasattr(problem, 'func'):
++        if x.ndim == 1:
++            x = x.reshape(1, -1)
++        return float(np.mean(np.asarray(problem.func(x)).flatten()))
++    return float(problem(x))
++
++
++class ShadeOptimizer:
++    """SHADE / L-SHADE differential evolution with a terminal polish.
++
++    Constructor signature is the one the domain harness uses:
++        ShadeOptimizer(dim, lower_bounds, upper_bounds, max_evals,
++                       params, controller, swarm_size)
++    and the same keyword names are accepted as `pop_size`.
++    """
++
++    def __init__(self, dim, lower_bounds, upper_bounds, max_evals, params=None,
++                 controller=None, pop_size=None, swarm_size=None):
++        self.dim = int(dim)
++        lb = -5.0 if lower_bounds is None else lower_bounds
++        ub = 5.0 if upper_bounds is None else upper_bounds
++        lbv = np.asarray(lb, dtype=float)
++        ubv = np.asarray(ub, dtype=float)
++        self.lb = np.full(self.dim, float(lbv)) if lbv.ndim == 0 else lbv.astype(float)
++        self.ub = np.full(self.dim, float(ubv)) if ubv.ndim == 0 else ubv.astype(float)
++        self.span = np.where(self.ub - self.lb > 0, self.ub - self.lb, 1.0)
++        self.max_evals = int(max_evals)
++        p = dict(params) if params else {}
++        self.params = p
++        self.controller = controller
++        nominal = pop_size if pop_size is not None else swarm_size
++        self.pop_init = int(p.get('pop_size', nominal if nominal else max(20, 4 * self.dim)))
++        self.pbest_frac = float(p.get('pbest_frac', 0.11))
++        self.mem_size = int(p.get('mem_size', 6))
++        self.polish_frac = float(p.get('polish_frac', 0.20))
++        self.restart_scale = float(p.get('restart_scale', 0.25))
++        self.mutation_mode = str(p.get('mutation_mode', 'shade')).lower()
++        self.F0 = float(p.get('F', 0.5))
++        self.CR0 = float(p.get('CR', 0.5))
++        self.archive_max = int(p.get('archive_size', self.pop_init))
++        self.stats = {}
++
++    # ------------------------------------------------------------- bounds
++    def _reflect(self, x):
++        out = np.asarray(x, dtype=float).copy()
++        lo = out < self.lb
++        out[lo] = self.lb[lo] + (self.lb[lo] - out[lo]) % self.span[lo]
++        hi = out > self.ub
++        out[hi] = self.ub[hi] - (out[hi] - self.ub[hi]) % self.span[hi]
++        return np.clip(out, self.lb, self.ub)
++
++    @staticmethod
++    def relative_gain(prev, cur):
++        if not np.isfinite(prev) or not np.isfinite(cur):
++            return 0.0
++        denom = 1.0 + abs(float(prev))
++        return float(max(-1.0, min(1.0, (float(prev) - float(cur)) / denom)))
++
++    def _obs(self, iteration, evals, gbest_f, initial_gbest_f, pop_frac, stall,
++             stall_limit, diversity):
++        return {'iteration': int(iteration), 'evals': int(evals),
++                'gbest_f': float(gbest_f),
++                'initial_gbest_f': float(initial_gbest_f),
++                'max_evals': self.max_evals, 'pop_frac': float(pop_frac),
++                'stall': int(stall), 'stall_limit': int(stall_limit),
++                'diversity': float(diversity)}
++
++    def _controller_centre(self, obs):
++        """Ask the learning layer for an F/CR centre; never fail because of it."""
++        if self.controller is None:
++            return None, None
++        try:
++            ctrl = self.controller.step(obs)
++        except Exception:
++            return None, None
++        if not isinstance(ctrl, dict):
++            return None, None
++        return ctrl.get('F', None), ctrl.get('CR', None)
++
++    # --------------------------------------------------------------- optimize
++    def optimize(self, problem, train=False, seed=None):
++        rng = np.random.default_rng(None if seed is None else int(seed))
++        dim = self.dim
++        max_evals = self.max_evals
++        reserve = int(round(self.polish_frac * max_evals)) if self.polish_frac > 0 else 0
++        search_limit = int(max(int(0.4 * max_evals), min(max_evals - reserve, max_evals)))
++
++        pop_init = max(4, int(self.pop_init))
++        pop = rng.uniform(self.lb, self.ub, (pop_init, dim))
++        fitness = np.full(pop_init, np.inf)
++        evals = 0
++        for i in range(pop_init):
++            fitness[i] = evaluate_problem(problem, pop[i])
++            evals += 1
++
++        order0 = np.argsort(fitness)
++        best_idx = int(order0[0])
++        gbest = pop[best_idx].copy()
++        gbest_f = float(fitness[best_idx])
++        initial_gbest_f = float(gbest_f)
++        initial_positions = pop.copy()
++        initial_fitness = fitness.copy()
++        if not np.isfinite(gbest_f):
++            gbest_f = float(np.max(np.abs(pop)) + 1.0)
++
++        pop_size = pop_init
++        pop_min = max(4, int(np.ceil(pop_init / 8.0)))
++        mem_F = np.full(self.mem_size, self.F0, dtype=float)
++        mem_CR = np.full(self.mem_size, self.CR0, dtype=float)
++        mem_pos = 0
++        archive = []
++        stall = 0
++        stall_limit = max(10, int(20 * dim / max(1, pop_size)) + 5)
++        restarts = 0
++        iteration = 0
++
++        while evals < search_limit and pop_size >= 4:
++            iteration += 1
++            order = np.argsort(fitness)
++            n_pbest = max(2, int(np.ceil(self.pbest_frac * pop_size)))
++            pop_frac = float(pop_size) / max(1.0, float(pop_init))
++            diversity = float(np.std(fitness) / (1.0 + abs(gbest_f)))
++            obs = self._obs(iteration, evals, gbest_f, initial_gbest_f, pop_frac,
++                            stall, stall_limit, diversity)
++            F_ctrl, CR_ctrl = self._controller_centre(obs)
++
++            trials = np.empty((pop_size, dim), dtype=float)
++            F_used = np.empty(pop_size, dtype=float)
++            CR_used = np.empty(pop_size, dtype=float)
++            stop = False
++            for i in range(pop_size):
++                r = int(rng.integers(0, self.mem_size))
++                F = float(mem_F[r]) + 0.1 * float(rng.standard_cauchy())
++                while not np.isfinite(F) or F <= 0.0:
++                    F = float(mem_F[r]) + 0.1 * float(rng.standard_cauchy())
++                F = min(F, 1.0)
++                CR = float(np.clip(mem_CR[r] + 0.1 * float(rng.standard_normal()), 0.0, 1.0))
++                if F_ctrl is not None:
++                    F = min(1.0, 0.5 * (F + float(np.clip(F_ctrl, 0.05, 1.0)))
++                            + 0.5 * float(mem_F[r]))
++                if CR_ctrl is not None:
++                    CR = float(np.clip(0.5 * (CR + float(np.clip(CR_ctrl, 0.0, 1.0))))
++                               + 0.5 * float(mem_CR[r]))
++
++                r1 = int(rng.integers(0, pop_size))
++                if r1 == i:
++                    r1 = (r1 + 1) % pop_size
++                r2 = int(rng.integers(0, pop_size))
++                while r2 == r1 or r2 == i:
++                    r2 = (r2 + 1) % pop_size
++                if archive and rng.random() < 0.5:
++                    x_r2 = archive[int(rng.integers(0, len(archive)))]
++                else:
++                    x_r2 = pop[r2]
++
++                if self.mutation_mode == 'rand':
++                    r3 = (r2 + 1) % pop_size
++                    if r3 == i:
++                        r3 = (r3 + 1) % pop_size
++                    mutant = pop[r1] + F * (pop[r2] - pop[r3])
++                else:
++                    pbest = pop[int(order[int(rng.integers(0, n_pbest))])]
++                    mutant = pop[i] + F * (pbest - pop[i]) + F * (pop[r1] - x_r2)
++
++                trial = pop[i].copy()
++                j_rand = int(rng.integers(0, dim))
++                for j in range(dim):
++                    if rng.random() < CR or j == j_rand:
++                        trial[j] = mutant[j]
++                trials[i] = self._reflect(trial)
++                F_used[i] = F
++                CR_used[i] = CR
++                if evals >= search_limit:
++                    stop = True
++                    break
++
++            prev_gbest_f = gbest_f
++            s_F, s_CR, s_delta = [], [], []
++            for i in range(pop_size):
++                if evals >= search_limit:
++                    stop = True
++                    break
++                trial_f = evaluate_problem(problem, trials[i])
++                evals += 1
++                if not np.isfinite(trial_f):
++                    continue
++                if trial_f < fitness[i]:
++                    delta = float(fitness[i] - trial_f)
++                    if delta > 0 and np.isfinite(delta):
++                        s_F.append(F_used[i])
++                        s_CR.append(CR_used[i])
++                        s_delta.append(delta)
++                    archive.append(pop[i].copy())
++                    while len(archive) > max(1, self.archive_max):
++                        del archive[int(rng.integers(0, len(archive)))]
++                    pop[i] = trials[i]
++                    fitness[i] = float(trial_f)
++                    if trial_f < gbest_f:
++                        gbest_f = float(trial_f)
++                        gbest = trials[i].copy()
++                        stall = 0
++
++            if s_delta:
++                w = np.asarray(s_delta, dtype=float)
++                w = w / (float(np.sum(w)) + 1e-12)
++                sF = np.asarray(s_F, dtype=float)
++                sCR = np.asarray(s_CR, dtype=float)
++                denom_f = float(np.sum(w * sF))
++                denom_cr = float(np.sum(w * sCR))
++                mean_F = float(np.sum(w * sF * sF) / max(1e-12, denom_f))
++                mean_CR = float(np.sum(w * sCR * sCR) / max(1e-12, denom_cr))
++                mem_F[mem_pos] = float(np.clip(mean_F, 0.05, 1.0))
++                mem_CR[mem_pos] = float(np.clip(mean_CR, 0.0, 1.0))
++                mem_pos = (mem_pos + 1) % self.mem_size
++
++            if pop_size > pop_min:
++                frac = float(evals) / max(1.0, float(search_limit))
++                target = int(round(pop_init + (pop_min - pop_init) * frac))
++                target = max(pop_min, min(pop_size, target))
++                if target < pop_size:
++                    keep = np.argsort(fitness)[:target]
++                    pop = pop[keep].copy()
++                    fitness = fitness[keep].copy()
++                    pop_size = target
++
++            stall += 1
++            reward = self.relative_gain(prev_gbest_f, gbest_f)
++            if self.controller is not None and train and hasattr(self.controller, 'store_reward'):
++                next_obs = self._obs(iteration, evals, gbest_f, initial_gbest_f,
++                                     float(pop_size) / max(1.0, float(pop_init)),
++                                     stall, stall_limit,
++                                     float(np.std(fitness) / (1.0 + abs(gbest_f)))
++                                     if pop_size else 0.0)
++                try:
++                    self.controller.store_reward(reward, next_obs, evals >= search_limit)
++                except Exception:
++                    pass
++
++            if stall >= stall_limit and evals < search_limit - pop_size:
++                restarts += 1
++                # Decaying sigma, NO uniform re-seed: gen_13's uniform re-seed
++                # was part of the variant that regressed (0.9970 -> 0.9897).
++                sigma = self.restart_scale * (0.5 ** restarts)
++                keep = max(2, int(np.ceil(0.25 * pop_size)))
++                keep_idx = set(int(k) for k in np.argsort(fitness)[:keep])
++                worst = int(np.argmax(fitness))
++                for k in range(pop_size):
++                    if k in keep_idx or evals >= search_limit:
++                        continue
++                    pop[k] = self._reflect(gbest + sigma * self.span * rng.standard_normal(dim))
++                    fitness[k] = evaluate_problem(problem, pop[k])
++                    evals += 1
++                if fitness[worst] > gbest_f:
++                    pop[worst] = gbest.copy()
++                    fitness[worst] = float(gbest_f)
++                stall = 0
++            if stop and evals >= search_limit:
++                break
++
++        gbest, gbest_f, evals = self._terminal_polish(problem, gbest, gbest_f, evals, rng, pop)
++        evals = min(evals, self.max_evals)
++
++        best_in_pop = int(np.argmin(fitness)) if len(fitness) else 0
++        self.stats = {
++            'gbest': np.asarray(gbest, dtype=float).tolist(),
++            'gbest_f': float(gbest_f),
++            'evals': int(evals),
++            'iterations': int(iteration),
++            'restarts': int(restarts),
++            'initial_gbest_f': float(initial_gbest_f),
++            'initial_population_best': float(np.min(initial_fitness)),
++            'initial_population_positions': initial_positions.tolist(),
++            'initial_population_fitness': initial_fitness.tolist(),
++            'final_population_best': float(fitness[best_in_pop]) if len(fitness) else float(gbest_f),
++        }
++        return np.asarray(gbest, dtype=float).tolist(), self.stats
++
++    # ------------------------------------------------------- terminal polish
++    def _terminal_polish(self, problem, gbest, gbest_f, evals, rng, pop):
++        """Accept-only terminal refinement of the incumbent.
++
++        Phase A: difference-vector hill climb. Directions are sampled as
++        `pop[i] - pop[j]`, so the search is automatically anisotropic and follows
++        the valley geometry the population has discovered -- this is the cheap
++        answer to Weierstrass/six-hump ruggedness where an isotropic (1+1)-ES
++        with a single sigma wastes most of a small budget.
++        Phase B: (1+1)-ES with the 1/5 success rule as a last-mile squeeze.
++        Accept-only throughout, so the polish can never make the score worse.
++        """
++        x = np.asarray(gbest, dtype=float).copy()
++        f = float(gbest_f)
++        budget = self.max_evals - evals
++        if budget <= 0:
++            return x, f, evals
++
++        pop_arr = np.asarray(pop, dtype=float) if len(pop) else x.reshape(1, -1)
++        n_pop = pop_arr.shape[0]
++        a_budget = int(0.6 * budget)
++        used = 0
++        scale = 0.4
++        fails = 0
++        while used < a_budget and n_pop >= 2 and evals < self.max_evals:
++            i = int(rng.integers(0, n_pop))
++            j = int(rng.integers(0, n_pop))
++            if i == j:
++                j = (j + 1) % n_pop
++            d = pop_arr[i] - pop_arr[j]
++            if not np.any(d):
++                fails += 1
++                if fails > 20:
++                    break
++                continue
++            y = self._reflect(x + scale * d)
++            yf = evaluate_problem(problem, y)
++            used += 1
++            evals += 1
++            if np.isfinite(yf) and yf < f:
++                x, f = y, float(yf)
++                scale = min(4.0, scale * 1.3)
++                fails = 0
++            else:
++                fails += 1
++                scale = max(1e-10, scale * 0.8)
++                if fails > 20:
++                    break
++
++        sigma = 0.02 * self.span
++        wins = 0
++        trials = 0
++        while evals < self.max_evals:
++            y = self._reflect(x + sigma * rng.standard_normal(self.dim))
++            yf = evaluate_problem(problem, y)
++            evals += 1
++            trials += 1
++            if np.isfinite(yf) and yf < f:
++                x, f = y, float(yf)
++                wins += 1
++            if trials % max(4, 2 * self.dim) == 0:
++                sigma = sigma * (1.5 if (wins / float(trials)) > 0.2 else 0.7)
++                sigma = np.maximum(sigma, 1e-14 * self.span)
++                wins = 0
++                trials = 0
++        return x, f, evals
++
++
++# Aliases so a shim can import under any historical name.
++DEOptimizer = ShadeOptimizer

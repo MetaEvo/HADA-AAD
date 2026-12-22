@@ -1,0 +1,134 @@
+diff --git a/findings.md b/findings.md
+index d859885..4e79516 100644
+--- a/findings.md
++++ b/findings.md
+@@ -2,4 +2,26 @@
+ 
+ Knowledge accumulated across generations. Read this before planning changes.
+ 
+-Append a short section per generation: what was tried, what worked, what failed, and the reasoning behind each conclusion.
+\ No newline at end of file
++Append a short section per generation: what was tried, what worked, what failed, and the reasoning behind each conclusion.
++
++## Generation 1 (from gen_initial, mean score 0.863)
++- Recorded scores: unimodal/quadratic problems are near-solved (f4 0.97, f7 0.98,
++  f9 0.98); the loss is concentrated in multimodal problems, f6=0.69 and f16=0.67,
++  and f3=0.89. So the low-level search already solves easy shapes and the headroom
++  is in multimodal/multi-funnel behavior.
++- Diagnosis (reasoning, not yet measured): the task agent previously received only
++  a vague prompt plus a path to prior artifacts; it had no concrete guidance on
++  which problems matter or which mechanisms help. The learning-layer reward is
++  binary on global-best improvement, which is almost always 0 on multimodal
++  problems, so the DQN gets nearly no training signal.
++- Action taken this generation: added hada_ext_bbob_guide.md and hada_ext_bbob_guide2.md
++  (scoring summary, problem difficulty breakdown, candidate low-level mechanisms:
++  adaptive population, stagnation restarts, mixed mutation, light local search;
++  and learning-layer improvements: reward shaping, richer observation, finer
++  action grid; plus hard API constraints). Rewrote task_agent.py instruction to
++  tell the agent it designs blind, to read both guides, and to keep the
++  constructible signatures intact.
++- Hypothesis to test next: a task agent given the difficulty breakdown and these
++  mechanisms should produce a targeted multimodal improvement and raise f6/f16
++  rather than over-engineer easy problems. A shaped continuous reward with a
++  richer observation should let the controller matter. Neither has been scored yet.
+diff --git a/task_agent.py b/task_agent.py
+index 0b3b161..46910d7 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -51,14 +51,26 @@ The files under `/hada/metabbo/`:
+ - `param_controller.py`: the abstract controller interface any learning layer must implement.
+ - `dqn_model.pt`: a saved checkpoint.
+ 
+-Explore many different designs across both layers, the low-level search and the learning layer, and modify both over time.
++Be aware: you cannot execute the code. You design blind, and the harness trains and
++scores the algorithm after you finish. So make the change you are most confident in,
++keep it runnable, and don't leave debugging output in the algorithm.
++
++Read `/hada/hada_ext_bbob_guide.md` before choosing a direction: it records the
++scoring formula, which problems actually limit the score, and which mechanisms
++usually help. It is a guide, not a law; you may test alternatives.
++
++A cheap high-value strategy when unsure: target the multimodal / multi-funnel
++problems named in the guide at the low-level search layer (adaptive population,
++restart on stagnation, mixed mutation, light local search), OR strengthen the
++learning layer (reward shaping, richer observation, better action resolution).
++Do both over successive runs.
+ {prev_context}
+ Rules:
+-1. Read the source code first.
++1. Read the source code first (including `/hada/hada_ext_bbob_guide.md`).
+ 2. Apply the change with the `editor` tool: `str_replace` for an existing file, `insert` for adding lines. Reading files is not a change. Prefer several small, targeted edits over one large rewrite; a large `new_str` is the usual cause of malformed tool calls.
+-3. One coherent change; keep the code runnable and keep signatures matching their callers.
++3. One coherent change; keep the code runnable and keep signatures matching their callers. Check the constraints in the guide; the domain harness constructs your classes and reads specific keys.
+ 4. Change only what is needed, and keep `domains/{domain}/` read-only: it defines how your algorithm is scored and must not be altered.
+-5. Modify both layers over time; do not stay on one.
++5. Modify both layers over time; do not stay on one. Track which problems you are trying to fix and why.
+ 
+ When the change is applied, reply with:
+ <json>
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+new file mode 100644
+index 0000000..99c9bb2
+--- /dev/null
++++ b/hada_ext_bbob_guide.md
+@@ -0,0 +1,24 @@
++# BBOB-Unconstrained Design Guide
++
++Read this before choosing a direction.
++
++## Scoring (do not change)
++- Trains on 8 problems for one training seed, then evaluates on 5 seeds on a validation split.
++- Per problem score = RI = (initial_gbest_f - gbest_f) / (initial_gbest_f - opt_val), clipped to [0, 1].
++
++Reaching the initial best scores 0; reaching the optimum scores 1. The harness
++reads gbest_f and initial_gbest_f from stats and tracks evals. evaluate_problem
++must return a scalar float; increment evals every call.
++
++## Problems that limit the score (initial-gen evidence, mean 0.863)
++- f3 Rastrigin (separable multimodal): 0.887
++- f4 Buche-Rastrigin: 0.970
++- f6 Attractive Sector (multimodal): 0.689  <- biggest loss driver
++- f7 Step Ellipsoid: 0.977
++- f9 Rosenbrock rotated: 0.983
++- f16 Weierstrass (multimodal non-separable): 0.672  <- biggest loss driver
++
++Unimodal / quadratic-like problems are already near-solved. The value comes from
++MULTIMODAL / MULTI-FUNNEL problems (f6, f16, f3). See part 2 in hada_ext_bbob_guide2.md
++
++
+diff --git a/hada_ext_bbob_guide2.md b/hada_ext_bbob_guide2.md
+new file mode 100644
+index 0000000..23475f6
+--- /dev/null
++++ b/hada_ext_bbob_guide2.md
+@@ -0,0 +1,30 @@
++# Part 2: Mechanisms and constraints
++
++## Mechanisms that tend to help multimodal / multi-funnel problems (ec_algorithm.py)
++1. Adaptive population. Start larger on multimodal; shrink as evals progress
++   (L-SHADE style). Big initial diversity then later exploitation helps f6/f16.
++2. Restart / stagnation escape. If relative improvement over a window stalls,
++   re-initialize part of the population or restart with a fresh seed.
++3. Mixed mutation. Alternate DE/rand/1 (explore) with DE/current-to-best/1
++   (exploit) as progress increases. A single fixed strategy hurts multimodal.
++4. Light local stage. Coordinate descent or a small trust-region perturbation on
++   the incumbent is cheap and fits Weierstrass (narrow global basin).
++
++
++## Learning layer (meta_learning.py)
++- It maps an observation to control parameters. Today: 3 features, BINARY reward
++  (1 if global best improved). On multimodal problems improvements are rare, so
++  most rewards are 0 and training is nearly blind. Improvements to explore:
++  - Reward shaping: continuous reward from relative improvement in log-space,
++    plus a small stagnation penalty to encourage strategic changes.
++  - Richer observation: add dimension, fraction of evals elapsed, population
++    diversity (fitness std or mean pairwise distance).
++  - Action space: fine CR resolution near 0 for multimodal; keep F and CR reachable.
++  - If retrained online each sweep: needs warmup, sensible epsilon schedule, target-net updates.
++
++## Hard constraints (do not break)
++- DiscreteDQNController must be constructible with kwargs model_path, training, seed.
++- Keep methods reset, step, store_reward, get_total_loss, get_sweep_return, and attribute net.
++- step must return a dict with keys F and CR (floats).
++- DEOptimizer must be constructible with dim, lb, ub, max_evals, params, controller, swarm_size;
++  optimize(problem, train=..., seed=...) must return (gbest, stats) with the required keys.

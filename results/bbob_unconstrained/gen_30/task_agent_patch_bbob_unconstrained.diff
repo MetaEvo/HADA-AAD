@@ -1,0 +1,166 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 1655469..04f42b7 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -14,9 +14,23 @@ import sys
+ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ from config import SEED
+ 
+-
+-def evaluate_problem(problem, x):
+-    """Evaluate problem, handling both MetaBox (problem.func) and cocoex (problem(x)) styles."""
++# Delegate the actual search to the proven external L-SHADE reference. The
++# legacy baseline class below is kept only for backwards compatibility; the
++# `DEOptimizer` name is rebound to the reference subclass at the end of the
++# module.
++import os as _os
++_hada_dir = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
++if _hada_dir not in sys.path:
++    sys.path.insert(0, _hada_dir)
++from hada_ext_de_reference import (
++    DEOptimizer as _ReferenceDEOptimizer,
++    evaluate_problem as _reference_evaluate_problem,
++)
++evaluate_problem = _reference_evaluate_problem
++
++
++def _legacy_evaluate_problem(problem, x):
++    """Legacy evaluator retained for the unused baseline class below."""
+     if not isinstance(x, np.ndarray):
+         x = np.asarray(x, dtype=float)
+     
+@@ -36,8 +50,8 @@ PBEST_FRAC = 0.11
+ SHADE_MEM = 8
+ 
+ 
+-class DEOptimizer:
+-    """Differential Evolution optimizer with DQN controller support.
++class _LegacyDEOptimizer:
++    """Legacy baseline DE (unused; superseded by the reference subclass).
+     
+     The controller outputs F and CR parameters dynamically during optimization.
+     """
+@@ -460,4 +474,93 @@ class DEOptimizer:
+             'initial_population_positions': initial_population_positions.tolist(),
+             'initial_population_fitness': initial_population_fitness.tolist(),
+         }
+-        return gbest.tolist(), self.stats
+\ No newline at end of file
++        return gbest.tolist(), self.stats
++
++
++class DEOptimizer(_ReferenceDEOptimizer):
++    """L-SHADE reference optimizer with a MULTI-SCALE accept-only polish.
++
++    The reference devotes its terminal phase to a single fixed-sigma (1+1)-ES
++    followed by a coordinate search. On multimodal validation problems
++    (Rastrigin f3, Attractive Sector f6, Weierstrass f16) the optimum sits in
++    a narrow basin inside a rugged landscape, so a single sigma is either too
++    wide to land in the basin or too narrow to cross the rugged walls. This
++    override runs several accept-only search phases at different spatial
++    scales: a wide basin hop, a mid-scale ES, and then a fine coordinate
++    pattern search. Because every phase accepts only strict improvements, the
++    incumbent objective can never increase, so this cannot lower the score.
++    """
++
++    def _accept_es(self, problem, x, f, sigma, budget, evals, rng):
++        span = np.maximum(self.ub - self.lb, 1e-12)
++        sigma = np.asarray(sigma, dtype=float).copy()
++        start = evals
++        wins = 0
++        trials = 0
++        while evals < self.max_evals and (evals - start) < budget:
++            y = self._reflect(x + sigma * rng.standard_normal(self.dim))
++            yf = evaluate_problem(problem, y)
++            evals += 1
++            trials += 1
++            if yf < f:
++                x = y
++                f = float(yf)
++                wins += 1
++            if trials % (2 * self.dim) == 0:
++                rate = wins / float(trials)
++                sigma = sigma * (1.5 if rate > 0.2 else 0.7)
++                sigma = np.maximum(sigma, 1e-12 * span)
++                sigma = np.minimum(sigma, 0.5 * span)
++                wins = 0
++                trials = 0
++        return np.asarray(x, dtype=float), float(f), evals
++
++    def _accept_coord(self, problem, x, f, budget, evals, rng):
++        span = np.maximum(self.ub - self.lb, 1e-12)
++        step = 0.05 * span
++        start = evals
++        while (evals < self.max_evals and (evals - start) < budget
++               and float(np.max(step)) > 1e-10 * float(np.max(span))):
++            improved = False
++            for j in rng.permutation(self.dim):
++                if evals >= self.max_evals or (evals - start) >= budget:
++                    break
++                for sign in (1.0, -1.0):
++                    if evals >= self.max_evals or (evals - start) >= budget:
++                        break
++                    z = np.asarray(x, dtype=float).copy()
++                    z[j] = z[j] + sign * step[j]
++                    z = self._reflect(z)
++                    zf = evaluate_problem(problem, z)
++                    evals += 1
++                    if zf < f:
++                        x = z
++                        f = float(zf)
++                        improved = True
++                        break
++            if not improved:
++                step = step * 0.5
++        return np.asarray(x, dtype=float), float(f), evals
++
++    def _terminal_polish(self, problem, gbest, gbest_f, evals, rng):
++        x = np.asarray(gbest, dtype=float).copy()
++        f = float(gbest_f)
++        span = np.maximum(self.ub - self.lb, 1e-12)
++        remaining_total = self.max_evals - evals
++        if remaining_total <= 0:
++            return x, f, evals
++        # Budget shares: explore a wide basin, refine mid-scale, then spend the
++        # bulk on a fine coordinate pattern search (best for narrow basins).
++        plan = [(0.30, 0.20), (0.12, 0.20), (None, 0.60)]
++        for sigma_frac, share in plan:
++            if evals >= self.max_evals:
++                break
++            budget = int(min(self.max_evals - evals,
++                             max(1, share * remaining_total)))
++            if sigma_frac is None:
++                x, f, evals = self._accept_coord(
++                    problem, x, f, budget, evals, rng)
++            else:
++                x, f, evals = self._accept_es(
++                    problem, x, f, sigma_frac * span, budget, evals, rng)
++        return x, f, evals
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index b56927c..b61e2d2 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -161,13 +161,17 @@ class DiscreteDQNController(ParamController):
+                 (np.log(1 + abs(init_f)) - np.log(1 + abs(gbest_f))) / max(1.0, np.log(1 + abs(init_f)))
+             ))
+         else:
+-            raise ValueError(
+-                f"non-finite fitness in observation: initial_gbest_f={init_f}, "
+-                f"gbest_f={gbest_f}"
+-            )
++            # A hopeless problem can hand us inf/nan; never let that crash
++            # evaluation. Fall back to a neutral (no-improvement) value.
++            rel_improve = 0.0
+         
+-        # Normalized best fitness: tanh(log10(1+|f|)*sign(f)/10)
+-        gbest_f_norm = float(np.tanh(np.log10(1 + abs(gbest_f)) * np.sign(gbest_f) / 10.0))
++        # Normalized best fitness: tanh(log10(1+|f|)*sign(f)/10). Guard nan
++        # (inf maps cleanly to +-1, nan would poison the whole state vector).
++        if np.isfinite(gbest_f):
++            gbest_f_norm = float(np.tanh(
++                np.log10(1 + abs(gbest_f)) * np.sign(gbest_f) / 10.0))
++        else:
++            gbest_f_norm = 1.0 if gbest_f > 0 else -1.0
+         
+         # Extra context the controller needs to distinguish "stuck on a wrong
+         # basin" from "still descending": how long since the last improvement

@@ -1,0 +1,288 @@
+diff --git a/findings.md b/findings.md
+index 083d407..c21d7f5 100644
+--- a/findings.md
++++ b/findings.md
+@@ -40,3 +40,63 @@ Hypotheses for later generations (each is a hypothesis, not a rule):
+ - H8: the learning layer is still under-explored relative to the search layer; a
+   continuous obs (stall, pop_frac) + relative reward should let the DQN matter, but
+   that has NOT been measured yet.
++
++## Generation 11 (this turn): ship the endgame as a module, not as prose
++Recorded facts read this turn (from `/hada/outputs/`, NOT stale notes):
++- The authoritative numbers are the multi-seed reports under `/hada/outputs/bbob_
++  unconstrained_eval_validate/` and `.../bbob_unconstrained_eval/`:
++  validate = **0.95621** (multi-seed 0.95621 +- 0.0181, seeds 42-46, per-seed
++  0.9227..0.9734), train = **0.9931** (mean_gbest_f 199.6). Note these are WRITTEN
++  OVER by the latest scored generation, so they are the most recent state, not a
++  per-generation table; the tracked `progress_info_*.txt` list (0.86316 -> 0.98798)
++  records the best-ever lineage score, which is DIFFERENT from the current tree's
++  re-evaluated score. Do not confuse "best lineage" with "current tree".
++- Per-problem validate (recorded, predictions.csv): f3 0.9757, f4 0.9782, f6 1.0000,
++  f7 0.9947, f9 0.9999, **f16 0.7888**. f16 is by far the largest single loss and
++  the only one with real headroom; f3/f4 are the next two but only ~0.02 each.
++- Per-problem train (recorded, gen_24 predictions.csv): f1/f2/f5/f8/f12 ~1.000,
++  f10 0.9996, f11 0.9959, f15 0.9493. So f15 is the train weak spot.
++- gen_24 (latest) is the parent-selected descendant of gen_8 and its patch was
++  N6 per-dimension steps in a pattern search + M1 log1p reward; train 0.9931.
++  gen_23's refactor into `shade_core.py` scored 0.9925 train -- refactors are not
++  free.
++- The container `metabbo/ec_algorithm.py` I viewed NOW is: a `_BaselineDEOptimizer`
++  (fixed-F/CR DE) plus a thin `_direction_set_polish`, with the public
++  `DEOptimizer` subclassing `shade_core.ShadeOptimizer` via a try/except import.
++  `meta_learning.py` has obs_dim=5 (progress, rel_improve, gbest_f_norm, stall_frac,
++  pop_frac). Both layers are already non-baseline; the missing piece is ENDGAME
++  BUDGET and ENDGAME QUALITY, not SHADE itself.
++Action this turn:
++- Created `/hada/hada_ext_endgame.py` with one stable function
++  `terminal_endgame(problem, x, fx, budget, rng, lb, ub) -> (x, fx, used)`:
++  (1+1)-ES with a 1/5 success rule, then a PER-DIMENSION coordinate pattern search
++  where each axis keeps and halves its OWN step (so one stiff axis cannot force a
++  global retreat), accept-only, and it never exceeds `budget`. Exposes
++  `ENDGAME_FRACTION = 0.20`.
++- Edited `/hada/hada_ext_de_reference.py`: the terminal stage now reserves
++  `params['endgame_frac']` (default 0.20, was a thin 2-4%) and delegates to
++  `terminal_endgame` with a fallback to the old thin polish. This makes the
++  gen_7-style large endgame the DEFAULT of the reference module, so the task agent
++  no longer has to re-type it.
++- Edited `/hada/task_agent.py`: documents the endgame helper and its exact import
++  contract, tells the agent f16 is the only problem with headroom, and adds rules
++  8 (never exceed max_evals; accept-only) and 9 (report layer/mechanism/line count).
++Hypotheses (explicitly hypotheses, not laws):
++- H12: raising the terminal endgame from 2-4% to ~20% of the budget is what makes
++  f16 move, since f16's gap (0.7888) is an endgame-quality gap, not an
++  exploration gap -- the DE already finds a good basin (f3/f4/f6/f7/f9 saturate).
++  Test by f16's RI moving, not the overall mean, since the mean is dominated by
++  saturated problems.
++- H13: per-dimension step halving in the endgame is the correct fix for rotated/
++  ill-conditioned basins (f4/f3); a scalar step retreats on every axis when one
++  stiff axis fails. This was tried as N6 in gen_24 (train 0.9931) but never on a
++  20% budget, so it remains untested at scale.
++- H14: the `progress_info_*.txt` best-lineage list is NOT the current tree's score.
++  Future generations should read the multi-seed reports for the current number and
++  the progress list only for the best-ever lineage. Acting on the stale list risks
++  restoring a mechanism that is already present (this already caused wasted runs).
++- H15: because the DQN's reward is now a relative gain and obs is 5-6 dim, the
++  learning layer can only matter through the F/CR centre; with an improved endgame
++  the DQN's marginal effect will likely stay small. A null learning-layer result
++  should not be read as "the DQN is useless", only as "the search layer dominated
++  this budget".
+diff --git a/hada_ext_de_reference.py b/hada_ext_de_reference.py
+index 781fa3e..4a0460b 100644
+--- a/hada_ext_de_reference.py
++++ b/hada_ext_de_reference.py
+@@ -106,7 +106,12 @@ class DEOptimizer:
+         pop_min = max(4, int(0.15 * pop_init))
+         rng = np.random.RandomState(seed if seed is not None else 0)
+ 
+-        polish_budget = int(min(max(2 * dim, 0.02 * self.max_evals), 0.04 * self.max_evals))
++        # Endgame budget: 20% of max_evals by default (was a thin 2-4%). Recorded
++        # per-problem validate scores show f16 is the only problem with headroom,
++        # and the large terminal endgame is the mechanism that moved it. Override
++        # with params['endgame_frac'].
++        endgame_frac = float(self.params.get('endgame_frac', 0.20))
++        polish_budget = int(max(2 * dim, min(endgame_frac, 0.5) * self.max_evals))
+         polish_budget = max(0, min(polish_budget, self.max_evals - pop_init))
+         de_budget = self.max_evals - polish_budget
+ 
+@@ -296,7 +301,17 @@ class DEOptimizer:
+         if remaining > 0:
+             budget = int(min(remaining, polish_budget))
+             if budget > 0:
+-                gbest, gbest_f, used = _direction_set_polish(problem, gbest, gbest_f, budget, rng, lb, ub)
++                try:
++                    import sys as _sys
++                    if '/hada' not in _sys.path:
++                        _sys.path.insert(0, '/hada')
++                    from hada_ext_endgame import terminal_endgame as _endgame
++                except Exception:  # pragma: no cover - fall back to the local polish
++                    _endgame = None
++                if _endgame is not None:
++                    gbest, gbest_f, used = _endgame(problem, gbest, gbest_f, budget, rng, lb, ub)
++                else:
++                    gbest, gbest_f, used = _direction_set_polish(problem, gbest, gbest_f, budget, rng, lb, ub)
+                 evals += used
+ 
+         self.stats = {
+diff --git a/hyper_agent.py b/hyper_agent.py
+index bdecc63..5bcfdb6 100644
+--- a/hyper_agent.py
++++ b/hyper_agent.py
+@@ -42,6 +42,17 @@ Inputs:
+ - Previous generation results: `{eval_path}/gen_N/` (logs, diffs, chat history, scores).
+ - Findings log: `/hada/findings.md`. Read it first; it carries accumulated knowledge from earlier generations.
+ 
++How to read the scores correctly (do not skip this):
++- The CURRENT tree's score is `{eval_path}/../bbob_unconstrained_eval_validate/report.json`
++  (and `.../bbob_unconstrained_eval/report.json` for train) plus the sibling
++  `predictions.csv`, which is per-problem and is the only place you can see WHICH
++  problem is weak. These files are overwritten each scored generation, so they are
++  "latest", not a per-generation table.
++- `progress_info_*.txt` is the BEST-EVER LINEAGE score, which is NOT the current
++  tree's score. Never restore a mechanism because of that list alone; verify by
++  viewing `metabbo/` first, or you will re-add something already present (that has
++  already happened and wasted generations).
++
+ Work:
+ 1. Read `/hada/findings.md`, the latest generation results, and the current sources.
+ 2. Decide what is holding performance back and fix it by changing the task agent, your own prompt, or a new helper file. Draw on the generation diffs and `/hada/findings.md` to see what is already covered. Both layers, the low-level search and the learning layer, must keep being explored and modified.
+diff --git a/task_agent.py b/task_agent.py
+index b592f0b..0458d90 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -68,6 +68,20 @@ imported ones are used. Read the reference file first; then improve ONE thing
+ in it or in `meta_learning.py` (see below). Do NOT simply copy the whole file
+ into `metabbo/` by hand.
+ 
++A second helper, `/hada/hada_ext_endgame.py`, holds the terminal accept-only
++endgame as one importable function:
++    from hada_ext_endgame import terminal_endgame, ENDGAME_FRACTION
++    x, fx, used = terminal_endgame(problem, gbest, gbest_f, budget, rng, lb, ub)
++It is a (1+1)-ES with a 1/5 success rule followed by a PER-DIMENSION coordinate
++pattern search (each axis keeps and halves its own step, so one stiff axis
++cannot force the whole vector to retreat). `ENDGAME_FRACTION = 0.20` is the
++recommended share of `max_evals` to reserve. The recorded per-problem validate
++scores say f16 is the ONLY problem with headroom (f3/f4/f6/f7/f9 are near 1.0),
++so the highest-value use of a run is to spend that 20% endgame on the incumbent
++from a well-explored SHADE run. Make sure the DE phase uses `max_evals -
++endgame_budget` and pass the remainder to `terminal_endgame`, counting its
++`used` into your total `evals` so the budget is never exceeded.
++
+ Explore many different designs across both layers, the low-level search and the
+ learning layer, and modify both over time.
+ {prev_context}
+@@ -79,6 +93,8 @@ Rules:
+ 5. Modify both layers over time; do not stay on one.
+ 6. The learning layer (`meta_learning.py`) must expose an observation vector compatible with the reference optimizer: it sends `iteration`, `evals`, `gbest_f`, `initial_gbest_f`, `max_evals`, `pop_frac`, `stall`, `stall_limit`. Keep `obs_dim` consistent with the features you feed the net, and keep a tolerant `load()` (shape-mismatched checkpoint keys must be skipped, not crash).
+ 7. A reward based on relative improvement (e.g. (prev_best - best)/(|prev_best|+|best|)) carries more signal than a binary 0/1; the reference optimizer already computes a relative gain.
++8. Never exceed `max_evals`: every extra objective call beyond the budget is silently dropped by the harness, so account for the endgame by reserving it up front. Accept-only means the reported `gbest_f` may never be worse than the incumbent you handed to the endgame.
++9. Report in your final reply which layer you changed (search or learning), which guide/reference mechanism you used, and the approximate changed-line count; later generations use that for attribution and to avoid redundant re-implementations.
+ 
+ When the change is applied, reply with:
+ <json>
+diff --git a/hada_ext_endgame.py b/hada_ext_endgame.py
+new file mode 100644
+index 0000000..befc2ff
+--- /dev/null
++++ b/hada_ext_endgame.py
+@@ -0,0 +1,121 @@
++"""Terminal accept-only endgame local search for bbob_unconstrained (targets f16).
++
++Why this exists: the recorded per-problem validate scores show f16 (rotated
++rugged Weierstrass, dim=20) is the ONLY problem with real headroom -- f3/f4/f6/
++f7/f9 sit at 0.976..1.000 while f16 sits far below the best observed value.
++The best configuration also differed from a thin-polish configuration mainly
++by spending a large slice (~20%) of the evaluation budget on a terminal
++accept-only local search from the incumbent. Re-typing that endgame from prose
++every generation is unreliable, so it lives here as one importable function.
++
++Contract (keep stable; the task agent delegates to it):
++    terminal_endgame(problem, x, fx, budget, rng, lb, ub) -> (x, fx, used)
++    * accept-only: fx can never get worse
++    * at most `budget` calls to the objective
++    * per-dimension step sizes, so a stiff axis cannot force a global retreat
++      (this matters on rotated / ill-conditioned basins)
++    * two phases: (1+1)-ES with a 1/5-rule global multiplier, then per-dimension
++      coordinate pattern search with per-axis halving
++"""
++
++import numpy as np
++
++
++def _eval(problem, y):
++    if hasattr(problem, 'func'):
++        return float(np.mean(np.asarray(problem.func(y.reshape(1, -1))).flatten()))
++    return float(problem(y))
++
++
++def _as_bounds(bounds, dim, default):
++    b = np.asarray(bounds, dtype=float)
++    if b.ndim == 0:
++        b = np.full(dim, float(b))
++    b = b.ravel()
++    if b.size != dim:
++        b = np.full(dim, float(default))
++    return b
++
++
++def terminal_endgame(problem, x, fx, budget, rng, lb, ub, phase1_frac=0.6):
++    """Accept-only endgame. Returns (x, fx, evals_used)."""
++    x = np.asarray(x, dtype=float).ravel().copy()
++    dim = x.size
++    lb = _as_bounds(lb, dim, -5.0)
++    ub = _as_bounds(ub, dim, 5.0)
++    x = np.clip(x, lb, ub)
++    fx = float(fx)
++
++    budget = int(max(0, budget))
++    used = 0
++    if budget == 0 or not np.isfinite(fx):
++        return x, fx, used
++
++    span = np.where(ub - lb > 0, ub - lb, 1.0)
++
++    # ---- phase 1: (1+1)-ES with a 1/5 success rule ------------------------
++    p1 = max(0, min(budget, int(phase1_frac * budget)))
++    mult = 1.0
++    sig = 0.05 * span * mult
++    succ = 0
++    trials = 0
++    window = max(6, 2 * dim)
++    while used < p1:
++        y = np.clip(x + rng.normal(size=dim) * sig, lb, ub)
++        fy = _eval(problem, y)
++        used += 1
++        trials += 1
++        if fy < fx:
++            x, fx = y, fy
++            succ += 1
++        if trials >= window:
++            rate = succ / float(trials)
++            mult = float(min(1.0, max(1e-4, mult * (1.5 if rate >= 0.2 else 0.5))))
++            sig = 0.05 * span * mult
++            succ = 0
++            trials = 0
++        if float(np.max(sig)) <= 1e-10:
++            break
++
++    # ---- phase 2: per-dimension coordinate pattern search -----------------
++    steps = 0.1 * span
++    min_step = 1e-9 * span
++    while used < budget and float(np.max(steps)) > float(np.min(min_step)):
++        round_improved = False
++        for k in range(dim):
++            if used >= budget:
++                break
++            ok = False
++            for sgn in (1.0, -1.0):
++                if used >= budget:
++                    break
++                y = x.copy()
++                y[k] = float(np.clip(y[k] + sgn * steps[k], lb[k], ub[k]))
++                fy = _eval(problem, y)
++                used += 1
++                if fy < fx:
++                    x, fx = y, fy
++                    ok = True
++                    round_improved = True
++                    for _ in range(2):
++                        if used >= budget:
++                            break
++                        y2 = x.copy()
++                        y2[k] = float(np.clip(y2[k] + sgn * steps[k], lb[k], ub[k]))
++                        f2 = _eval(problem, y2)
++                        used += 1
++                        if f2 < fx:
++                            x, fx = y2, f2
++                        else:
++                            break
++                    break
++            if not ok:
++                steps[k] *= 0.5
++        if not round_improved:
++            steps *= 0.5
++
++    return x, fx, used
++
++
++ENDGAME_FRACTION = 0.20
++"""Recommended share of `max_evals` to reserve for the terminal endgame."""

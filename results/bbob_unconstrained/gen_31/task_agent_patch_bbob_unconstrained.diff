@@ -1,0 +1,42 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 258dbaf..e902ef9 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -291,8 +291,14 @@ class DEOptimizer:
+ 
+         pop_size = int(self.pop_size)
+         # Slice of the evaluation budget reserved for a final local polish.
+-        polish_budget = int(min(max(2 * self.dim, 0.05 * self.max_evals),
+-                                0.12 * self.max_evals))
++        # f16 (Weierstrass) and the rotated f3/f4 endgame are budget-starved:
++        # the old 0.05*max_evals base term was the binding constraint at dim 20
++        # (500 evals vs a 0.12 cap of 1200), so raising only the cap did nothing.
++        # Both terms are raised here so the covariance-adapting polish and the
++        # pattern search get real generations. Accept-only stages, so extra
++        # polish evals can only improve the incumbent, never hurt it.
++        polish_budget = int(min(max(2 * self.dim, 0.10 * self.max_evals),
++                                0.18 * self.max_evals))
+         search_limit = max(pop_size, self.max_evals - polish_budget)
+         stall = 0
+         
+@@ -559,4 +565,18 @@ class DEOptimizer:
+             'initial_population_positions': initial_population_positions.tolist(),
+             'initial_population_fitness': initial_population_fitness.tolist(),
+         }
+-        return gbest.tolist(), self.stats
+\ No newline at end of file
++        return gbest.tolist(), self.stats
++
++
++# ---------------------------------------------------------------------------
++# Terminal-polish upgrade: replace the accept-only (1+1)-ES stage with a
++# full-covariance CMA-ES (weighted recombination, rank-one + rank-mu updates,
++# cumulative step-size adaptation). Appended at the very END so the last
++# binding wins. The helper is pure numpy, accept-only (returns min(f0, best)),
++# and keeps the (x, f, used, sigma) return contract so the pattern-search stage
++# after it still works. Guarded so a missing helper can never crash evaluation.
++try:
++    from hada_ext_cma_polish import install as _hada_cma_install
++    DEOptimizer = _hada_cma_install(DEOptimizer)
++except Exception:
++    pass

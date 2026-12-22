@@ -1,0 +1,121 @@
+diff --git a/findings.md b/findings.md
+index 75268a0..fa3ae68 100644
+--- a/findings.md
++++ b/findings.md
+@@ -151,3 +151,41 @@ Hypotheses (explicitly not laws):
+   future patches should be additive edits confined to the polish function or to
+   reward/observation plumbing.
+ 
++## Generation 8 (hyper-agent turn; container outputs re-read)
++Recorded facts (from `/hada/outputs/`, not inferred):
++- gen_27 train `bbob_unconstrained_eval/report.json` = **0.9948125** (best train
++  measured so far); `/hada/outputs/bbob_unconstrained_eval/report.json` = 0.9885875.
++- The validate side did NOT reproduce that: `bbob_unconstrained_eval_validate/`
++  `report.json` = 0.9798333 for one seed, while `multi_seed_report.json` over seeds
++  42-46 = **0.0 for every seed** and `predictions.csv` is `0.0000` on all six
++  validate problems. The single-seed number and the five-seed zeros cannot both be
++  a real RI mean, so the multi-seed sweep most plausibly aborted early.
++- Source check (viewed `metabbo/ec_algorithm.py` and `metabbo/meta_learning.py`):
++  R1, R4/L7, R5 SHADE, R6 archive, R7 LPSR, N1 large endgame, **N6 per-dimension
++  steps** and **M1 log1p reward** are all PRESENT (inherited via gen_24). gen_27's
++  N3 p_best schedule is ABSENT (`p_best_frac = self.params.get('p_best', 0.1)`).
++- `meta_learning.py` `_obs_to_tensor` still contains an explicit
++  `raise ValueError(...)` on non-finite fitness. That is a single point of failure
++  for an entire sweep.
++Changes this turn:
++1. `task_agent.py`: step 0 corrected to name N6+M1 as already present (so a
++   redundant restore is unlikely), the scheduled bundle is now N3 (adaptive
++   p_best) + M2 (per-sweep epsilon), and a new ROBUSTNESS block forbids `raise`
++   in observation paths, requires sanitising non-finite fitness, and demands
++   integer-guarded `randint`/`argmin`/`argmax`.
++2. `hada_ext_bbob_guide.md`: new section 4e with this bundle, the recorded
++   0.9948 train / 0.0 five-seed-validate fact, and the current-source inventory;
++   it supersedes 4c (N6+M1) which is already applied.
++Hypotheses (not laws):
++- H12 (reasoning from the recorded single-seed-vs-five-seed contradiction): the
++  biggest available gain this generation is not a new search mechanism but
++  eliminating the crash path, because a robustness fix can turn 0.0 into ~0.98
++  on five seeds. Test by checking that `multi_seed_report.json` is non-zero and
++  consistent with the single-seed value.
++- H13: N3 (adaptive p_best 0.2 -> 0.05) was measured-good on train (0.9948) but
++  its validate contribution is still unmeasured; restoring it is low-risk, not
++  proven.
++- H14: M2 per-sweep epsilon should matter more than M1 did, because with one
++  global decay the later sweeps of a 5-seed run act greedily on an untrained
++  region; to be judged by per-seed variance, not by the mean alone.
++
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+index 38ac828..7e8146b 100644
+--- a/hada_ext_bbob_guide.md
++++ b/hada_ext_bbob_guide.md
+@@ -87,6 +87,34 @@ R4 What the polish itself does. gen_1 used a coordinate pattern search; gen_4 re
+ R5 (gen_7) SHADE current-to-pbest/1 with success-history F/CR. `H=8`, `mem_F`,
+    `mem_CR` arrays, `mem_pos` pointer, `p_best=0.1`. Per individual: sample
+    `F_mem = mem_F[mem_pos]`, `F_samp = clip(F_mem + 0.1*tan(pi*(rand-0.5)), 0.05, 1.2)`
++
++### 4e. THIS GENERATION's bundle (supersedes 4c's N6+M1, which are ALREADY PRESENT)
++Recorded this turn (container sources + `outputs/generate_20261114_030528_051456/gen_27/`):
++- gen_27 train `bbob_unconstrained_eval/report.json` = **0.9948125** (best train ever).
++- `/hada/outputs/bbob_unconstrained_eval/report.json` (train) = 0.9885875.
++- `/hada/outputs/bbob_unconstrained_eval_validate/report.json` = **0.9798333** single-seed,
++  but `multi_seed_report.json` over seeds 42-46 = **0.0 on EVERY seed**, and
++  `predictions.csv` holds `0.0000` for all six validate problems (f3/f4/f6/f7/f9/f16).
++  A per-seed 0.0 next to a single-seed 0.98 is a crash/exception pattern, not a
++  tuning plateau: the sweep died before writing a real score.
++- The current container source ALREADY has R1, R4/L7, R5, R6, R7, N1, **N6** and **M1**
++  (gen_24's patch is in the lineage). gen_27's N3 p_best schedule is NOT in the source.
++
++Mandatory bundle now (robustness first, mechanism second):
++  (learning layer, M2) per-sweep epsilon schedule: `reset()` sets
++    `self.epsilon = self.epsilon_start` (store it in `__init__`) and keeps the
++    per-update decay; a single global decay means later sweeps run fully greedy.
++  (learning layer, M1b) `_obs_to_tensor` must NEVER raise on non-finite fitness:
++    replace the `ValueError` with `gbest_f = float(np.nan_to_num(gbest_f, nan=0.0,
++    posinf=0.0, neginf=0.0))` and the same for `init_f`, then clamp. Reasons:
++    NaN/inf gbest occurs when a trial vector hits a domain error on an unseen
++    instance, and a raise there zeroes all five seeds at once.
++  (search layer, N3) adaptive `p_best`: `p_best_start=0.2` early, decaying linearly
++    to `p_best_end=0.05` over `evals/search_limit`, with `p_best` kept as the
++    default floor. gen_27 measured 0.9948 train with it, so it is a measured-good
++    mechanism worth re-adding.
++Keep the total patch additive and under ~60 changed lines.
++
+    (guard non-finite), `F_i = clip(0.7*F_samp + 0.3*F_base, 0.05, 1.2)`,
+    `CR_i = clip(0.7*(CR_mem + 0.1*randn()) + 0.3*CR_base, 0.0, 1.0)`. Rank set
+    `p_n = max(2, ceil(p_best*pop_size))`, `p_idx = argsort(fitness)[:p_n]`; mutation
+diff --git a/task_agent.py b/task_agent.py
+index 7eb9fc0..01cd000 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -62,10 +62,27 @@ container is the BEST MEASURED CONFIGURATION** (validate 0.9880, train 0.9937):
+ it already has R1 stagnation restart, R4/L7 interleaved direction-set polish,
+ R5 SHADE current-to-pbest/1 with success history, R6 bounded archive, R7 L-SHADE
+ population reduction, the LARGE N1 terminal endgame (20-22% of budget), and the
+-6-dim observation in `meta_learning.py`. Confirm this by viewing them. If it is
+-all present, your job is NOT a restore: it is to add exactly ONE small mechanism
+-on top, from the guide's section 4c bundle (this generation: N6 per-dimension
+-step vector in `_direction_set_polish` + M1 log-space continuous reward).
++6-dim observation in `meta_learning.py`, AND it already carries N6 (per-dimension
++step vector in `_direction_set_polish`) and M1 (log1p continuous reward) from
++the gen_24 patch. Confirm this by viewing them. If it is all present, your job
++is NOT a restore: it is to add exactly ONE small mechanism on top, from the
++guide's section 4c bundle (this generation: N3 adaptive p_best schedule in
++the SHADE mutation + M2 per-sweep epsilon schedule in the controller).
++
++ROBUSTNESS IS THE BINDING CONSTRAINT RIGHT NOW. Recorded fact: the last
++multi-seed validate run returned 0.0 on ALL FIVE seeds while the single-seed
++run of the same source returned ~0.98. A single exception in one sweep zeroes
++the whole score, so this patch must be exception-free on unseen instances.
++Rules for that:
++- Never `raise` from an observation/learning path. In `_obs_to_tensor` replace
++the `ValueError` for non-finite fitness with sanitising (`np.nan_to_num`, then
++clip) so a NaN/inf gbest degrades gracefully instead of killing the sweep.
++- Every `rng.randint` must be given an explicit integer-ish argument, e.g.
++`int(rng.randint(0, max(1, n)))`, never a bare `rng.randint(0, ...)` on a
++float or an empty range; guard every `np.argmin`/`np.argmax` on a possibly
++empty array with a size check.
++- Guard every division by `max(1, ...)` and give every new local a default
++value before its first use.
+ Do not rewrite the core loop, do not move code into new modules, and do not
+ re-implement SHADE/archive/LPSR -- a wholesale refactor has already scored WORSE
+ (0.9925 train). A patch is expected to change well under 80 lines.

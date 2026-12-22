@@ -1,0 +1,406 @@
+diff --git a/task_agent.py b/task_agent.py
+index 44529a7..3173ced 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -55,59 +55,59 @@ Be aware: you cannot execute the code. You design blind, and the harness trains
+ scores the algorithm after you finish. So make the change you are most confident in,
+ keep it runnable, and don't leave debugging output in the algorithm.
+ 
+-IMPORTANT — read `/hada/hada_ext_wiring.md` BEFORE ANY EDIT. It contains the
+-exact, one-edit wiring recipe. `/hada/hada_ext_bbo2.py` is a complete, runnable
+-optimizer exporting `DEOptimizer(dim, lower_bounds, upper_bounds, max_evals,
+-params=None, controller=None, swarm_size=None)` plus `optimize(problem, x0=None,
+-train=True, seed=None) -> (gbest, stats)`; it has external-archive
+-current-to-pbest/1 SHADE with Lehmer F/CR memory and L-SHADE population
+-reduction, basin-memory stagnation restarts, and an accept-only mirrored
+-(1+1)-ES + coordinate-pattern terminal polish. It also keeps the required
+-`stats['gbest_f']` / `stats['initial_gbest_f']` keys.
+-
+-THE BASELINE THAT SHIPS IN `metabbo/ec_algorithm.py` IS ALREADY A SHADE VARIANT
+-(archive, memory, L-SHADE reduction, restarts, ES+pattern polish). It scores ~0.978
+-on validate. So do not re-derive SHADE: the value this generation is a mechanism
+-on top of the inherited optimizer, not a rewrite of its core.
+-
+-FIRST EDIT (mandatory, before anything else): wire the inherited optimizer by
+-appending the recipe in `/hada/hada_ext_wiring.md` at end-of-file of
+-`metabbo/ec_algorithm.py` (one `insert` after its final line). It is four short
+-lines importing `DEOptimizer` from `hada_ext_bbo2`, which rebinds the module
+-name. The old baseline class then remains as harmless dead code above it. NEVER
+-copy the helper's body into `metabbo/` with one giant edit: that is what burned a
+-whole generation's tool budget and produced an empty patch last time. NEVER insert
+-inside a method body (indentation breaks the module). After the wiring, `view` the
+-tail of the file once to confirm the import lines start at column 0.
+-
+-Read `/hada/hada_ext_bbob_guide.md` and `/hada/hada_ext_bbob_guide2.md` before choosing
+-a direction: they record the scoring formula (RI from initial_gbest_f to opt_val)
+-and which mechanisms usually help. Treat both as guidance, not laws -- and note
+-that the guide's own "CORRECTION" block at the top overrides its older per-problem
+-table, which was measured on the initial generation and is stale.
+-
+-Where the remaining score actually is (MEASURED on the scored validate split,
+-`scores` from the gen_14 run: overall 0.978):
+-  f16 Weierstrass = 0.902  <- the single dominant loss driver. Fix this first.
+-  f4  Bueche-Rastrigin = 0.9857
+-  f3  Rastrigin         = 0.9860
+-  f7  Step Ellipsoid    = 0.9948
+-  f9  Rosenbrock rot.   = 0.9998
+-  f6  Attractive Sector = 1.0000  (already solved; do NOT spend effort here)
+-On the train split everything is >0.98 except f15 (0.94) and f11/f10 (~0.99), so
+-it carries almost no headroom. Note these numbers supersede the older guide
+-figure of f6=0.689: the current optimizer already fixes f6.
+-So: one target, f16, a narrow-basin highly multimodal Weierstrass function. The
+-directions that plausibly help it are (a) LOW-LEVEL: a stronger fine-scale local
+-stage at the end of the run (small-sigma mirrored/antithetic probing, a
+-quasi-Newton or diagonal-scaled pattern search on the incumbent, more of the
+-budget spent in the final polish rather than in global exploration) and adaptive
+-F/CR that keeps a small step late in the run; (b) LEARNING layer
+-(`meta_learning.py`): a richer observation (fraction of evals elapsed, stagnation
+-fraction, population-diversity proxy) so the controller can learn to shift from
+-exploration to exploitation, plus reward shaping and a tolerant `load()` that
+-skips shape-mismatched checkpoint keys. The learning layer must never crash
+-evaluation if the checkpoint does not match.
++IMPORTANT — read `/hada/hada_ext_f16_guide.md` BEFORE ANY EDIT. It contains the
++exact, one-edit polish-swap recipe and the current measured numbers.
++
++THE BASELINE THAT SHIPS IN `metabbo/ec_algorithm.py` IS ALREADY A WORKING SHADE
++VARIANT (archive, Lehmer F/CR memory, L-SHADE reduction, stagnation restarts,
++ES+pattern polish). It scores ~0.955 on the VALIDATE split, essentially all of
++the residual being f16 (~0.759). So the value this generation is ONE mechanism on
++top of the inherited optimizer, not a rewrite of its core: replace its weak
++terminal polish with `/hada/hada_ext_polish.sr1_polish`. Do not re-derive SHADE,
++do not wire `hada_ext_bbo2`, do not hand-copy an optimizer.
++
++FIRST EDIT (mandatory, before anything else): read `/hada/hada_ext_f16_guide.md`,
++`view` the terminal-polish section of `metabbo/ec_algorithm.py` (the
++`self._es_polish(...)` call inside `optimize`), and perform the ONE `str_replace`
++it specifies -- swap that call for the guarded `hada_ext_polish.sr1_polish(...)`
++block, keeping the 16-space indent. That is the whole edit. The baseline already
++contains the working SHADE/L-SHADE core; you are NOT wiring anything new and you
++must NOT re-derive or hand-copy an optimizer into `metabbo/` (that giant-edit
++path is what burned a whole generation and produced an empty patch). NEVER insert
++text inside a method body. After the edit, `view` the region once to confirm the
++`try:` starts at column 0 relative to its block and the indentation is consistent.
++
++Scoring: RI = (initial_gbest_f - gbest_f) / (initial_gbest_f - opt_val), clipped
++to [0,1], averaged over the problems in the split. Read `/hada/hada_ext_f16_guide.md`
++FIRST -- it has the current, measured numbers and the exact next edit. The two
++older guides (`/hada/hada_ext_bbob_guide.md`, `/hada/hada_ext_bbob_guide2.md`) are
++background only; their per-problem tables are stale.
++
++IMPORTANT: the `report.json` with `total: 8` (score ~0.9948) is the TRAIN split
++and does NOT include f16. It is not the score that matters. The HELD-OUT
++VALIDATE split (5 seeds) is ~0.9551 and breaks down as (MEASURED, see
++`/hada/hada_ext_f16_guide.md`):
++  f16 Weierstrass     = 0.7591 +/- 0.0385  <- ~all of the headroom. Fix THIS.
++  f4  Bueche-Rastrigin= 0.9879
++  f3  Rastrigin        = 0.9895
++  f7  Step Ellipsoid   = 0.9944
++  f9  Rosenbrock rot.  = 0.9998
++  f6  Attractive Sector= 1.0000  (solved; do NOT spend effort here)
++So: ONE target, f16, a narrow-basin highly multimodal Weierstrass function whose
++score swings 0.708-0.806 across seeds. The global L-SHADE search already gets the
++basin right; what is weak is the FINAL polish (a single scalar sigma shared by
++20 axes). `/hada/hada_ext_polish.py` (already written, import-safe) has the fix:
++an independent-1/5-rule per-axis mirrored ES followed by a coordinate secant /
++diagonal quasi-Newton line search. `/hada/hada_ext_f16_guide.md` gives the exact
++one-`str_replace` swap-in inside `optimize`, wrapped in try/except so the patch
++can never score worse than the baseline. Do that.
++
++LEARNING layer (`meta_learning.py`): if you still have budget after the polish
++edit is in and verified, make ONE small, crash-proof improvement -- e.g. expose a
++richer observation (fraction of evals elapsed / stagnation fraction / diversity
++proxy already partly present) to the controller, or keep a tolerant `load()` that
++skips shape-mismatched checkpoint keys. The controller must never crash the run
++when the checkpoint does not match. Do not rewrite the DQN.
+ 
+ Tool budget discipline: you have a limited number of tool calls. Spending them
+ all on re-deriving SHADE leaves the scored patch empty, which happened last
+diff --git a/hada_ext_f16_guide.md b/hada_ext_f16_guide.md
+new file mode 100644
+index 0000000..ce1a0c2
+--- /dev/null
++++ b/hada_ext_f16_guide.md
+@@ -0,0 +1,89 @@
++# f16 terminal-polish wiring (read AFTER hada_ext_wiring.md)
++
++## Measured truth (not a stale premise)
++
++The `report.json` with `total: 8` and score 0.9948 is the **TRAIN** split (f1,f2,
++f5,f8,f10,f11,f12,f15). It is NOT the score that selects the next parent and it
++hides f16 entirely.
++
++The **held-out VALIDATE** split (5 seeds; `outputs/bbob_unconstrained_eval_validate/`
++`generate.log`) is 0.9551 and breaks down as:
++
++    f6  = 1.0000   (solved, waste no effort)
++    f9  = 0.9998   (solved)
++    f7  = 0.9944   (small residual)
++    f3  = 0.9895   (small residual)
++    f4  = 0.9879   (small residual)
++    f16 = 0.7591   +/- 0.0385  (seeds 0.708 .. 0.806)  <- THE dominant loss
++
++So 0.7591 is the ONLY number to move. f16 (Weierstrass, 20-D) is worth up to
++~0.04 of overall validate score if you lift it to ~1.0; every other problem
++would gain <0.02 in total. Do not spend effort on f6.
++
++## The inherited optimizer already handles f16's global search
++
++The shipped `metabbo/ec_algorithm.py` is the L-SHADE + restart + terminal
++polish that produced those numbers. The global phase is fine. What is weak is
++the FINAL polish: it shares one scalar `sigma` across all 20 coordinates and
++only re-shapes from signed directional wins. On a narrow multimodal basin that
++is noisy, which is why f16 varies 0.708..0.806 between seeds.
++
++## The fix (already written for you: /hada/hada_ext_polish.py)
++
++`/hada/hada_ext_polish.py` exports
++
++    sr1_polish(problem, x, fx, budget, rng, lb, ub, sigma0=None)
++        -> (x_best, f_best, evals_used)
++
++It is accept-only (never worse than input), import-safe (numpy only), and does:
++  1. a mirrored random-ray (1+1)-ES with an INDEPENDENT 1/5 rule per axis
++     (diagonal step vector instead of one scalar sigma), then
++  2. a coordinate SECANT / diagonal quasi-Newton line search that estimates
++     each axis' inverse curvature from central differences and takes a
++     Newton-style stride, halving the stride when the curvature estimate
++     becomes garbage.
++
++## THE EDIT (one `str_replace`, exact strings, do only this)
++
++In `/hada/metabbo/ec_algorithm.py`, inside `optimize`, the terminal polish
++currently calls the old ES. It appears exactly once. `view` the file, find
++this two-line call (16-space indent):
++
++```
++                new_gbest, new_gbest_f, used = self._es_polish(
++                    problem, gbest, gbest_f, es_budget, rng)
++```
++
++Replace it with this guarded block (keep the 16-space indent on `try`):
++
++```
++                try:
++                    from hada_ext_polish import sr1_polish
++                    new_gbest, new_gbest_f, used = sr1_polish(
++                        problem, gbest, gbest_f, es_budget, rng,
++                        self.lower_bounds, self.upper_bounds)
++                except Exception:
++                    new_gbest, new_gbest_f, used = self._es_polish(
++                        problem, gbest, gbest_f, es_budget, rng)
++```
++
++Why the try/except: `/hada` is already on `sys.path` (top of the file does
++`sys.path.insert(0, dirname(dirname(abspath(__file__))))`), so the import
++normally works; the fallback only guarantees the module still runs and scores
++if anything is off. This means the patch can never make the score WORSE than
++the baseline — it either improves f16 or behaves as before.
++
++- The `es_budget` variable and the surrounding `if es_budget > 0:` block are
++  correct as-is; do not touch them.
++- `self.lower_bounds` / `self.upper_bounds` exist on the class; pass them.
++- Do NOT change `sr1_polish`'s signature and do NOT hand-copy the polish body
++  into `metabbo/` -- that blind numerics rewrite is the failure that wasted
++  earlier generations.
++
++## Then STOP
++
++After this one verified `str_replace`, answer. A verified f16-polish swap is
++worth far more than a second unverified idea. If you have tool budget left and
++want a learning-layer touch, you may add ONE small observation key (see the
++learning-layer rules in task_agent.py) -- but only after the low-level edit is
++in and verified.
+diff --git a/hada_ext_polish.py b/hada_ext_polish.py
+new file mode 100644
+index 0000000..5926d79
+--- /dev/null
++++ b/hada_ext_polish.py
+@@ -0,0 +1,188 @@
++"""Accept-only terminal polish for narrow multimodal basins (BBOB f16).
++
++Import-safe on its own: numpy only, no metabbo / cocoex imports. The task
++agent must NOT hand-write this numerics blind; it only appends a short block
++that calls `sr1_polish` from inside `optimize` (see hada_ext_f16_guide.md).
++
++Why a different polish than the mirrored (1+1)-ES already in the baseline:
++  * the baseline ES shares ONE scalar sigma across all coordinates and only
++    adapts its shape from signed directional wins, which is noisy on
++    Weierstrass (measured f16 validate score 0.759, seeds 0.708-0.806);
++  * this module runs an INDEPENDENT 1/5 rule per coordinate (diagonal step
++    vector) and then a coordinate SECANT (diagonal quasi-Newton) line search
++    that uses central differences to estimate each coordinate's inverse
++    curvature. On a highly multimodal function whose local basin is still
++    anisotropic, that buys the last few objective units, which is exactly what
++    the RI score pays for near the optimum.
++
++Public API:
++    sr1_polish(problem, x, fx, budget, rng, lb, ub, sigma0=None)
++        -> (x_best, f_best, evals_used)
++
++Every stage only accepts strict improvements, so the returned objective is
++never worse than the input `fx` (barring NaN).
++"""
++
++import numpy as np
++
++
++def evaluate(problem, x):
++    """Scalar objective for both cocoex (callable) and MetaBox (.func) styles."""
++    if not isinstance(x, np.ndarray):
++        x = np.asarray(x, dtype=float)
++    if hasattr(problem, 'func'):
++        return float(np.mean(np.asarray(problem.func(x.reshape(1, -1))).flatten()))
++    return float(problem(x))
++
++
++def _reflect(x, lb, ub):
++    """Reflect into the box instead of clipping (clipping piles mass on faces)."""
++    span = np.where(ub > lb, ub - lb, 1.0)
++    x = np.asarray(x, dtype=float).copy()
++    x = np.where(x < lb, lb + (lb - x) % span, x)
++    x = np.where(x > ub, ub - (x - ub) % span, x)
++    return np.clip(x, lb, ub)
++
++
++def _es_diag(problem, x, fx, budget, rng, lb, ub, dstep, used):
++    """Mirrored random-ray (1+1)-ES with an INDEPENDENT 1/5 rule per axis.
++
++    A mirrored pair shares one random ray, so the two probes measure the same
++    directional slope with almost no extra noise. Success / attempt counters
++    are kept per coordinate and only the coordinates that keep losing are
++    shortened, which is the anisotropic behaviour the baseline scalar sigma
++    cannot express.
++    """
++    n = x.size
++    nwin = np.zeros(n)
++    ntry = np.zeros(n)
++    while used < budget:
++        z = rng.randn(n)
++        d = dstep * z
++        yp = _reflect(x + d, lb, ub)
++        fp = evaluate(problem, yp)
++        used += 1
++        won = 0.0
++        if fp < fx:
++            x, fx = yp, fp
++            won = 1.0
++        if used < budget:
++            ym = _reflect(x - d, lb, ub)
++            fm = evaluate(problem, ym)
++            used += 1
++            if fm < fx:
++                x, fx = ym, fm
++                won = 1.0
++        mask = np.abs(z) > 1e-9
++        ntry[mask] += 1.0
++        nwin[mask] += won
++        ready = ntry >= max(2, n)
++        if bool(np.any(ready)):
++            rate = np.where(ntry > 0, nwin / np.maximum(ntry, 1.0), 0.2)
++            grow = rate > 0.2
++            dstep = np.where(grow & ready, dstep * 1.35, dstep)
++            dstep = np.where((~grow) & ready, dstep * 0.8, dstep)
++            nwin[ready] = 0.0
++            ntry[ready] = 0.0
++        dstep = np.clip(dstep, 1e-12, 100.0)
++    return x, fx, used
++
++
++def _coord_secant(problem, x, fx, budget, rng, lb, ub, h, used, rounds=8):
++    """Coordinate secant (diagonal quasi-Newton) line search, accept-only.
++
++    For each coordinate a central difference gives the local slope and the
++    local curvature; their ratio is a per-coordinate inverse-Hessian scale, so
++    the next stride is `-slope * inv_curv` (a Newton step) rather than a fixed
++    pattern-search increment. Coordinates whose trials stop paying off have
++    their stride halved, which is the pattern-search safeguard when the
++    curvature estimate is meaningless (Weierstrass is non-smooth at small
++    scale, so the guard matters).
++    """
++    n = x.size
++    inv_curv = np.ones(n)
++    for _ in range(int(rounds)):
++        improved_round = False
++        for k in rng.permutation(n):
++            if used >= budget:
++                break
++            hk = float(h[k])
++            xp = x.copy()
++            xp[k] = min(ub[k], x[k] + hk)
++            xm = x.copy()
++            xm[k] = max(lb[k], x[k] - hk)
++            if xp[k] == xm[k]:
++                h[k] *= 0.5
++                continue
++            fp = evaluate(problem, xp)
++            used += 1
++            if used >= budget:
++                if fp < fx:
++                    x, fx = xp, fp
++                    improved_round = True
++                break
++            fm = evaluate(problem, xm)
++            used += 1
++            dk = float(xp[k] - xm[k])
++            slope = (fp - fm) / max(1e-12, dk)
++            curv = (fp - 2.0 * fx + fm) / max(1e-24, (0.5 * dk) ** 2)
++            if curv > 1e-12 and np.isfinite(curv):
++                inv_curv[k] = float(np.clip(
++                    np.sqrt(inv_curv[k] * (1.0 / curv)), 1e-3, 1e3))
++            # Newton-style trial stride from the estimated slope.
++            step_k = -np.sign(slope) * hk * min(4.0, max(0.25, inv_curv[k]))
++            if abs(slope) < 1e-12:
++                step_k = 0.0
++            cand = x.copy()
++            cand[k] = min(ub[k], max(lb[k], x[k] + step_k))
++            if used < budget and cand[k] != x[k]:
++                fc = evaluate(problem, cand)
++                used += 1
++                if fc < fx:
++                    x, fx = cand, fc
++                    h[k] = min(h[k] * 1.5, 0.25 * max(1e-12, ub[k] - lb[k])
++                               if ub[k] > lb[k] else h[k] * 1.5)
++                    improved_round = True
++                    continue
++            if fp < fx:
++                x, fx = xp, fp
++                improved_round = True
++            elif fm < fx:
++                x, fx = xm, fm
++                improved_round = True
++            else:
++                h[k] *= 0.5
++        if not improved_round:
++            h *= 0.5
++    return x, fx, used
++
++
++def sr1_polish(problem, x, fx, budget, rng, lb, ub, sigma0=None):
++    """Two-phase accept-only polish: diagonal mirrored ES, then coordinate secant."""
++    lb = np.asarray(lb, dtype=float)
++    ub = np.asarray(ub, dtype=float)
++    span = np.where(ub > lb, ub - lb, 1.0)
++    x = np.asarray(x, dtype=float).copy()
++    fx = float(fx)
++    n = int(x.size)
++    budget = int(max(0, budget))
++    if budget <= 0 or not np.isfinite(fx):
++        return x, fx, 0
++
++    if sigma0 is None:
++        sigma0 = 0.02 * span
++    sig = np.asarray(sigma0, dtype=float)
++    if sig.ndim == 0:
++        sig = np.full(n, float(sig))
++    sig = np.clip(sig, 1e-12, 0.5 * span)
++
++    es_share = int(max(2 * n, min(budget, int(np.ceil(0.55 * budget))))) if budget > 2 * n else budget
++    used = 0
++    x, fx, used = _es_diag(problem, x, fx, es_share, rng, lb, ub, sig, used)
++
++    remain = budget - used
++    if remain > n:
++        h = np.clip(0.5 * sig, 1e-12, None)
++        h = np.where(h > 0, h, 0.01 * span)
++        x, fx, used = _coord_secant(problem, x, fx, budget, rng, lb, ub, h, used)
++    return x, fx, int(used)

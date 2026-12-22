@@ -1,0 +1,196 @@
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+index dc470c9..fb9a93e 100644
+--- a/hada_ext_bbob_guide.md
++++ b/hada_ext_bbob_guide.md
+@@ -9,21 +9,29 @@ below are `recorded`, not guessed, unless a line says otherwise.
+ - 8 problems form the training sweep (the DQN is trained on them), 6 hold-out problems
+   form the validate split.
+ - The generation loop ranks candidates by the **validate** score, not the train score.
+-- Recorded validate scores: one score per generation iteration, i.e. gen_N is not
+-  re-scored on validate every time; the loop only scores the child it just produced.
+-  5-iteration validate bests were [0.86316, 0.96463, 0.96463, 0.96463, 0.96463] and the
+-  full 8-iteration list ended [.., 0.96463, 0.96870] with lineage
+-  ['initial'(0.86316), gen_1(0.96463), gen_7(0.96870)]. So:
+-    initial 0.8632, gen_1 0.9646, gen_2 0.9561, gen_3 crashed (no patch),
+-    gen_4/gen_5/gen_6 did not beat gen_1, **gen_7 0.9687 = new best measured validate**.
+-- Recorded train scores (`report.json` per generation): initial 0.8632, gen_1 0.9903,
+-  gen_4 0.9890, gen_5 0.9856, gen_6 0.9683, **gen_7 0.9921 = best train ever measured**.
+-  Train is essentially saturated; what is left is validate generalisation.
+-- Recorded gen_7 validate per-problem (best-gen eval, score 0.9687 overall): the ONLY
+-  sizeable loss is **f16_i1 (Weierstrass, dim 20) = 0.8422**; then f3 0.9864, f4 0.9857,
+-  f7 0.9980, f9 0.9999, f6 1.0000. Reasoning (not measured): nearly all future validate
+-  gain sits in f16's rugged rotated endgame plus the last ~1.4% of f3/f4's
+-  high-conditioning basins. Optimising anything else is second-order.
++- Recorded validate scores (each generation is scored once, on the child it just
++  produced): initial 0.86316, gen_1 0.96463, gen_2 0.95610, gen_3 crashed (no patch),
++  gen_4 0.96463, gen_5 0.96463, gen_6 0.96463, gen_7 0.96870 (SHADE bundle),
++  gen_8 0.96463?, gen_9 0.96463?, **gen_10 0.97945 = BEST validate ever measured**
++  (its train score was also the best ever, 0.99706, so this is not a validate-only fluke).
++- Recorded train scores (`report.json`, best-generation file): initial 0.8632, gen_1 0.9903,
++  gen_4 0.9890, gen_5 0.9856, gen_6 0.9683, gen_7 0.9921, gen_8 0.9937, gen_9 0.99534,
++  **gen_10 0.99706 = best train ever measured**. Train is essentially saturated; the wins
++  that matter are validate wins.
++- Recorded per-problem comparison, same 6 validate problems, older SHADE run vs the
++  most recent best run (score 0.9687 -> 0.97945):
++    f16_i1  0.8422 -> 0.9417  (+0.0995)
++    f3_i1   0.9864 -> 0.9725  (-0.0139)
++    f4_i1   0.9857 -> 0.9686  (-0.0171)
++    f7_i1   0.9980 -> 0.9941  (-0.0039)
++    f9_i1   0.9999 -> 0.9998
++    f6_i1   1.0000 -> 1.0000
++  This is the single most important recorded fact in this guide: the N1-style big
++  terminal endgame BOUGHT +0.099 on rugged f16 and PAID ~-0.031 on the two smooth
++  ill-conditioned ellipsoids f3/f4. The remaining job is to rebalance, not to add
++  more endgame. Reasoning (not measured): a fixed-size terminal polish is too large
++  for a smooth quadratic basin that was still descending and too small for a rugged
++  rotated Weierstrass basin, so its size must be conditioned on descent activity (N7).
+ - Recorded gen_initial per-problem losses were concentrated in the multimodal problems
+   (f6 Attractive Sector 0.69, f16 Weierstrass 0.67); gen_1 pushed every recorded train
+   problem to >= 0.98. Reasoning (not measured): what is left is (a) local endgame
+@@ -102,18 +110,39 @@ R8 (gen_7) Controller observation widened to 6 dims: add `pop_frac = pop_size/po
+ already applied: R1 stagnation restart, R2 terminal budget reserve, R3 learning
+ layer observation/reward/loader, R4 direction-set polish, L7 memetic trigger schedule,
+ L2 stage-split hybrid polish (gen_6), R5 SHADE current-to-pbest/1, R6 archive, R7 LPSR,
+-R8 6-dim observation (gen_7 -- the current best configuration on BOTH splits).
++R8 6-dim observation, N1 multi-start terminal endgame (3 re-seeded probes), LPSR
++population shrink inside the plain-DE core.
+ If one of these is missing from the source, restoring it is a legitimate patch.
+ 
++**R9 = the best measured configuration (validate 0.97945, train 0.99706).** It is the
++PLAIN DE core carrying: R1 restart, R2 terminal reserve, R4 direction-set polish,
++L7 interleaved memetic triggers, LPSR pop shrink, N1 multi-start terminal polish, and
++R8 6-dim observation. Recorded contrast: the SHADE bundle R5+R6+R7+R8 alone scored
++validate 0.9687 / train 0.9921. So on this domain a well-scheduled plain DE +
++local refinement beat a SHADE success-history core. Hypothesis to keep testing, not
++a law: R5/R6/R7 can still be layered ON R9 later (they are not falsified as
++components, only as a replacement for the DE core).
++
+ ### 4b. Untried queue (gen-relative rank, best first)
+-N1 f16-targeted endgame: f16 (Weierstrass) is the only real validate loss (0.8422).
+-   Give the LAST local phase a much bigger share (e.g. the terminal polish gets
+-   0.20-0.25*max_evals) and start it from BOTH the incumbent AND the best of three
+-   re-seeded neighbours (`gbest + randn(dim)*0.05*span`), keeping whichever wins.
+-   Cheap, directly attacks the measured bottleneck.
++N7 (TOP PICK) Descent-conditioned endgame size. Recorded: a fixed big terminal polish
++   bought f16 +0.099 but cost f3/f4 -0.031. So make the reserve ADAPTIVE: track how
++   much `gbest_f` improved over the last ~15% of the search budget (`late_gain` relative
++   to `abs(gbest_f)+1e-12`). If the DE is still descending (late_gain > ~1e-4) the smooth
++   basins are still productive -> terminal polish = ~0.08*max_evals. If it has stalled
++   (late_gain <= 1e-4) the basin is exhausted/rugged -> terminal polish = ~0.22*max_evals
++   and the N1 multi-start probes kick in. Implement by choosing `polish_budget` at the
++   END (not the start) of the DE loop, from a `late_gain` variable updated every
++   generation, and clamp it to [0.05, 0.25]*max_evals. Keep exactly ONE `evals` counter:
++   the DE loop must still stop at `max_evals - polish_budget`, so recompute
++   `search_limit` each generation instead of freezing it before the loop.
++   Expects: f3/f4 back toward 0.986 while f16 stays >= 0.94.
++N6 Coordinate-wise step adaptation in the polish: per-dimension step vector, halved
++   independently per dimension on failure, so ill-conditioned rotated ellipsoids (f3/f4)
++   converge faster along the short axes. (Second choice if N7 feels too invasive.)
+ N2 Restart from the archive: on an R1 stagnation trigger, instead of uniform re-seeding,
+-   draw half the new individuals from the R6 archive (perturbed by
++   draw half the new individuals from a small archive (perturbed by
+    `randn(dim)*0.1*span`) so a previous good basin is re-explored rather than lost.
++N1 was applied -- do not re-propose the fixed-size version as new.
+ N3 Adaptive `p_best` schedule: decay `p_best` from 0.2 to 0.05 over the run so early
+    generations spread around many basin candidates and late ones exploit one.
+ N4 Multi-start best-of-runs: split the budget into 2 independent SHADE runs
+@@ -124,11 +153,16 @@ N5 Learned restart control: make the controller's action space include a restart
+ N6 Coordinate-wise step adaptation in the polish: per-dimension step vector, halved
+    independently per dimension on failure, so ill-conditioned rotated ellipsoids (f3/f4)
+    converge faster along the short axes.
+-M-series (learning layer, still all untried): M1 continuous log-space reward
+-   `log1p(max(0, init_f - f_new))`; M2 per-sweep epsilon restart in `reset()`;
+-   M3 richer action space (hold previous F/CR, or a shrink factor); M4 observation
+-   adds `dim/50`, `evals/max_evals`, diversity; M5 controller ablation to prove the
+-   DQN is a lever. Keep the tolerant loader whenever obs_dim changes.
++M-series (learning layer). M1 is OWED/IN PROGRESS this generation: bounded
++   partial-credit reward, e.g. `r = clip((f_prev - f_new)/(abs(f_prev)+1e-12), 0, 1)`
++   with a small constant floor (e.g. 0.01) when `gbest_f` improved, instead of the
++   binary 1.0/0.0 -- on a saturated multimodal basin the binary reward is 0 almost
++   everywhere and the DQN gets no gradient. Keep it a plain float in [0,1] so
++   `store_reward(reward, next_obs, done)` and `current_sweep_reward` are unchanged.
++   Still untried: M2 per-sweep epsilon restart in `reset()`; M3 richer action space
++   (hold previous F/CR, or a shrink factor); M4 observation adds `dim/50`,
++   `evals/max_evals`, diversity; M5 controller ablation to prove the DQN is a lever.
++   Keep the tolerant loader whenever obs_dim changes.
+ 
+ ### 4c. Next-best single pick this generation
+ If R5-R8 are missing: restore them. If they are present: N1 (f16 endgame) is the
+diff --git a/task_agent.py b/task_agent.py
+index a39dfd8..9051cbe 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -58,26 +58,41 @@ constructible signatures intact, and leave no debug output in `metabbo/`.
+ Step 0, before designing anything new: read `/hada/hada_ext_bbob_guide.md` and
+ `/hada/findings.md` (both short and authoritative), then VIEW the current sources.
+ `metabbo/` is reset to the plain baseline between generations, so a mechanism that
+-scored well earlier is often absent -- and the best measured configuration so far
+-(gen_7: train 0.9921, validate 0.9687) is the set R5-R8 (SHADE current-to-pbest/1
+-with success history + bounded archive + LPSR population reduction + 6-dim
+-observation). Check for it explicitly, both in `ec_algorithm.py` and in
+-`meta_learning.py` (`obs_dim`). If any of R5-R8 is missing, restoring it is the
+-highest-value action. Then add exactly ONE new mechanism from the guide's section
+-4b (N1-N6 or an M-series item), on top of the restore. Restoring without adding
+-something new, or adding something new into an already-restored baseline, are both
+-acceptable outcomes only if you say which is the case.
++scored well earlier is often absent. The best measured configuration is NOT the
++SHADE bundle (gen_7 with SHADE scored validate 0.9687); it is the plain-DE core
++plus refinement set **R9** = R1 stagnation restart, R2 terminal budget reserve,
++R4 direction-set polish, L7 interleaved memetic triggers, LPSR population shrink,
++N1 multi-start terminal polish (3 re-seeded probes + big polish budget), and the
++6-dim controller observation (`pop_frac`). That combination measured validate
++0.97945, the highest ever recorded. Check each R9 ingredient explicitly in
++`ec_algorithm.py` and in `meta_learning.py` (`obs_dim` == 6, `pop_frac` used).
++If one is missing, restore it. Do NOT swap the DE core out for a SHADE/
++current-to-pbest/1 success-history core: that exact swap was measured worse.
++Then add exactly ONE new mechanism from the guide's section 4b queue, on top of
++the restore, and say in your reply which R9 ingredients were already present,
++which you restored, and which single new id you added.
+ 
+ If you change `obs_dim`, change it consistently in `meta_learning.py`
+ (`DiscreteDQNController.__init__`) AND in both observation dicts fed from
+ `ec_algorithm.py`, and keep the tolerant checkpoint loader (copy only shape-matching
+ entries, refresh `target_net`) so a mismatched `dqn_model.pt` never crashes.
+ 
+-Measured bottleneck to keep in mind: on the validate split gen_7 loses essentially
+-all of its points on f16 (Weierstrass, dim 20, RI 0.8422); f3/f4 sit at ~0.986 and
+-the rest are >= 0.998. So an endgame/local-refinement change is worth more than a
+-global exploration change right now, and the learning-layer change with the best
+-chance of mattering is one that makes the controller act differently late in a run.
++Measured bottleneck, most recent validate run (score 0.97945 over 6 problems):
++f16_i1 0.9417, f3_i1 0.9725, f4_i1 0.9686, f7 0.9941, f9 0.9998, f6 1.0000. Compared
++with the earlier SHADE run (f16 0.8422, f3 0.9864, f4 0.9857) the N1 endgame
++clearly BOUGHT f16 (+0.099) but PAID for it on the two smooth ill-conditioned
++ellipsoids (f3 -0.014, f4 -0.018). So the shape of the remaining work is a
++REBALANCE, not more endgame: keep the f16 gain while giving the smooth quadratic
++basins their progress back (guide id N7). The single most valuable change is an
++endgame whose size is conditioned on whether the DE is still descending -- a fixed
++20% terminal polish is simultaneously too much for f3/f4 and not enough for a
++rugged f16 restart.
++
++This generation also owes ONE small learning-layer change (search layer work has
++dominated): use M1 in the guide -- partial-credit reward -- replacing the binary
++`improved = 1.0 / 0.0` in `ec_algorithm.py` with a bounded continuous reward.
++Keep the reward a plain float so `store_reward(reward, next_obs, done)` is
++unchanged, keep it in [0, 1] so `current_sweep_reward` stays interpretable.
+ 
+ Explore both layers, the low-level search (`ec_algorithm.py`) and the learning layer
+ (`meta_learning.py`), over successive generations.
+@@ -94,11 +109,13 @@ Rules:
+ 6. Modify both layers over time; do not stay on one.
+ 
+ When the change is applied, reply with a `response` field that (a) states which
+-of R5-R8 were ALREADY present in the source and which you restored, (b) names the
+-ONE new mechanism you added by its guide id, and (c) names the problem you expect
+-it to help. Later generations use this for attribution, so be specific:
++R9 ingredients were ALREADY present in the source and which you restored, (b) names
++the ONE new search-layer mechanism you added by its guide id, and (c) names the M-series
++learning-layer change you made (M1 partial-credit reward is owed this generation
++unless the source already has a non-binary reward), and (d) names the problem you
++expect each to help. Later generations use this for attribution, so be specific:
+ <json>
+-{{"response": "R5-R8 absent (obs_dim was 5, no SHADE/archive/LPSR) so I restored R5-R8; added N1 f16-targeted endgame with a 20% terminal polish from incumbent + 3 re-seeded neighbours; expects f16 validate RI to rise above 0.8422"}}
++{{"response": "R9 already present (restart, reserve, direction-set polish, memetic triggers, LPSR, 6-dim obs); added N7 descent-conditioned endgame so the terminal polish gets 8% of budget when DE is still descending and 22% when it has stalled, targeting f3/f4 without losing f16; added M1 partial-credit reward = clip((f_prev - f_new)/(|f_prev|+1e-12), 0, 1) with a small constant floor so saturated basins are not all-zero; expects f3/f4 validate RI back to ~0.986 and f16 to stay >= 0.94"}}
+ </json>"""
+         new_msg_history = chat_with_agent(
+             instruction,

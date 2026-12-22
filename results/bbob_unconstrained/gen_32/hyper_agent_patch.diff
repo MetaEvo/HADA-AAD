@@ -1,0 +1,272 @@
+diff --git a/findings.md b/findings.md
+index e48c54d..1754d7d 100644
+--- a/findings.md
++++ b/findings.md
+@@ -83,6 +83,72 @@ HYPOTHESES (UNMEASURED):
+   still runs instead of raising TypeError mid-eval. stats['evals'] is clamped
+   to max_evals so the harness never sees an over-count.
+ 
++## Generation 3 (from gen_27, head lineage gen_31)
++
++MEASURED (validate, /hada/outputs/bbob_unconstrained_eval_validate/report.json,
++score 0.97983): f3 0.9792, f4 0.9761, f6 1.0000, f7 0.9952, f9 0.9998,
++f16 0.9287. So the previous generation's polish-then-compare basin helper
++DID work: f16 went 0.7537 -> 0.9287 (+0.175) and validate mean 0.943 -> 0.980.
++That is a scored, recorded fact, and it retires the gen-2 exploration question.
++f16 is no longer “never escapes its basin”; it is ~0.07 short, i.e. it finds a
++good basin and stops refining earlier than the optimum requires.
++
++MEASURED (train, gen_27/bbob_unconstrained_eval/report.json, 8 problems,
++0.99481): f15 0.9617 | f11 0.9972 | f10 0.9997 | f8 0.9999 | other five 1.0000.
++So f15 Weierstrass-adjacent / f11 are the worst on the train split, not f16.
++
++OWN REASONING (structural count of the code, NOT a benchmark measurement):
++- The learning layer almost certainly never trains. `store_reward` fires once
++  per generation; `_train_step` needs step_count % update_freq == 0 AND
++  len(replay_buffer) >= batch_size. Defaults update_freq=10, batch_size=64
++  imply >=70 generations before the FIRST gradient step, while pop_size = 5*dim
++  = 100 at dim 20 means one generation eats ~100 evals of a small budget.
++- The reward is literally `else: improved = 0.0` on every non-improving
++  generation (the large majority), so even if it did train, gradients would be
++  dominated by zero-return transitions. The old guidance (“make the reward
++  continuous”) was never actually applied to that branch.
++- Landings in `_explore_basins` use `np.clip(best_x + rng.randn(dim)*r*span)`;
++  at r = 0.60/0.40 span most Gaussian mass falls outside the box and collapses
++  onto the boundary, so part of the basin search is a boundary search.
++
++ACTION THIS GENERATION:
++- New helper /hada/hada_ext_dense_learn.py: dense_reward(prev_gbest, gbest,
++  prev_mean, mean, stall, stall_limit) = the old improvement term + bounded
++  population-progress term (mean fitness improves far more often than gbest)
++  + stall penalty, clamped to [-0.6,1.2]; reflect() folding out-of-box mass
++  back inside; mark() stamps stats['hada_dense_learn'] and
++  stats['hada_reflect_landing'] / REFLECT_MARKER for no-op detection.
++- task_agent.py prompt: ledger re-measured (f6 solved, f16 0.9287, train f15
++  0.9617), explicitly says DO NOT re-derive a basin hop; primary target is the
++  learning layer, with concrete edits L1 (replace the zero-reward branch with
++  dense_reward), L2 (reflect the landings), L3 (marker keys in stats), L4 (set
++  DiscreteDQNController update_freq 10->2, batch_size 64->16 so training
++  actually starts), plus the exact helper wiring snippet to append once at EOF.
++
++HYPOTHESES (UNMEASURED):
++- H5: L4 alone should move a multimodal problem (f16/f15), because a controller
++  that takes zero gradient steps is indistinguishable from a fixed F/CR, and
++  this is the first run where the DQN can plausibly learn within one run.
++- H6: dense_reward's population-progress term is the safe half (it is tiny,
++  bounded, and never removes the improvement term); if it hurts, the next
++  generation should keep the stall penalty and shrink pop_term to 0 rather
++  than reverting to `else: 0.0`.
++- H7: reflect() should be measured against clip() at the 0.60/0.40 rungs. If
++  f16 does NOT move after this generation, suspect that the remaining shortfall
++  is the polish budget split (22% reserve + 40% leftover fine ES), not the
++  landing distribution.
++- H8 (diagnostic): markers stats['hada_dense_learn'] and
++  stats['hada_reflect_landing'] must be True in the eval stats of this
++  generation. If a generation scores byte-identical to its parent, check them
++  before concluding the mechanism was ineffective (gen_17 lesson).
++
++CATALOGUE of older helpers still on disk (some are now dead code):
++PYC files mention hada_ext_aniso_polish, hada_ext_shade_core,
++hada_ext_fine_polish, hada_ext_cma_polish, hada_ext_de_reference, hada_ext_sep_polish;
++generate logs show metabbo/shade_core.py being patched in gen_25. Those files are
++not in the top-level listing this generation, so treat them as discarded and do
++not assume any of those mechanisms is currently active. The live mechanism is
++
+ NOTE for the next generation: nobody has yet MEASURED whether the validate
+ split reports the same 6 problems after a task-agent change. Report-level
+ scores (0.943 validate vs 0.989 train) are the only checked numbers here; the
+diff --git a/task_agent.py b/task_agent.py
+index 7dd81ba..f0301a4 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -56,19 +56,20 @@ scores the algorithm after you finish. So make the change you are most confident
+ keep it runnable, and don't leave debugging output in the algorithm.
+ 
+ MEASURED LEDGER you should reason from. The most recent 5-seed VALIDATE split
+-(the split that actually decides the score) scored 0.943 and broke down as:
+-  f3 Rastrigin      0.9609
+-  f4 Bueche-Rastr.  0.9526
++(the split that actually decides the score) now scores 0.97983 and broke down as
++(f16 = 0.9287, up from 0.7537 -> the basin-explore mechanism WORKED; keep it):
++  f3 Rastrigin      0.9792
++  f4 Bueche-Rastr.  0.9761
+   f6 AttractiveSec  1.0000   (solved)
+-  f7 StepEllipsoid  0.9909
+-  f9 Rosenbrock rot 0.9997
+-  f16 Weierstrass   0.7537   <- 0.041 of the 0.057 total gap
+-f6 is DONE; do not spend a run on it. The TRAIN split already scores 0.9888,
+-so this is not overfitting. It is f16 (and secondarily f3/f4): the algorithm
+-lands in a good-but-not-global basin and then refines it only to ~1e-6, while
+-f16's incumbent is still ~13 absolute above its optimum. That is a MECHANISM
+-gap, not a constant to tune (stricter iteration caps, bigger populations and
+-plain step-size tweaks have been tried and did not move the plateau).
++  f7 StepEllipsoid  0.9952
++  f9 Rosenbrock rot 0.9998
++  f16 Weierstrass   0.9287   <- still ~0.07 short; the largest single gap left
++  TRAIN split (8 problems) = 0.9948, worst f15 = 0.9617 (then f11 0.9972)
++So the low-level basin machinery is now largely RIGHT: f6 solved, f16 moved
+++0.175. The proof that f16 stays short is elsewhere -- see the LEARNING section
++below, where the training loop is shown to (probably) never take a gradient step
++and the reward is shown to be exactly 0 on most generations. Do NOT spend this
++run re-deriving a basin hop, and do NOT retune constants inside the basin code.
+ 
+ REUSABLE HELPER (read it; do not rewrite it): `/hada/hada_ext_basin_explore.py`
+ is numpy-only and self-contained. It provides:
+@@ -93,8 +94,42 @@ Two wiring rules, learned the hard way:
+ Do not reintroduce mirrored/opposing-sample pairs; that measured as a
+ regression in an earlier generation.
+ 
+-LEARNING-LAYER DIRECTION for this run (both layers must keep moving). The
+-controller's store_reward gets a rel-gain reward that is ~0 for long stretches
++LEARNING-LAYER DIRECTION for this run (THIS IS THE RUN'S PRIMARY TARGET).
++Use the new helper `/hada/hada_ext_dense_learn.py` (numpy-only, read it). It
++gives `dense_reward(prev_gbest, gbest, prev_mean, mean, stall, stall_limit)`
++(improvement + bounded population-progress + stall penalty, clamped to
++[-0.6,1.2], never exactly 0) and `reflect(x, lb, ub)`. THREE concrete edits,
++all inside `metabbo/ec_algorithm.py` (metabbo/meta_learning.py stays as is):
++  L1. Replace `else: improved = 0.0` with the dense_reward call: capture
++      `prev_mean_fit = float(np.mean(fitness))` just before the inner DE loop
++      and `mean_fit = float(np.mean(fitness))` just after it, then
++      `improved = _hdl.dense_reward(prev_gbest_f, gbest_f, prev_mean_fit, mean_fit, stall, stall_limit)`.
++      Set `self._hada_dense_learn_used = True`.
++  L2. In `_explore_basins`, replace the landing line
++      `cand = np.clip(best_x + rng.randn(self.dim) * r * span, lb, ub)`
++      with `cand = _hdl.reflect(best_x + rng.randn(self.dim) * r * span, lb, ub)`
++      and set `self._hada_reflect_used = True`. Gaussian tails at 0.60/0.40 span
++      currently clip onto the box edge; this folds that mass back inside.
++  L3. Add `'hada_dense_learn': bool(getattr(self, '_hada_dense_learn_used', False))`
++      and `'hada_reflect_landing': bool(getattr(self, '_hada_reflect_used', False))`
++      to the final stats dict. These are the markers: if a generation scores
++      byte-identical to its parent, look at them first.
++Wiring for the helper module (append at the very END of ec_algorithm.py, after
++the DEOptimizer class, ONCE -- never twice):
++
++import importlib.util as _hada_uil2
++_spec2 = _hada_uil2.spec_from_file_location('hada_ext_dense_learn', '/hada/hada_ext_dense_learn.py')
++_hdl = _hada_uil2.module_from_spec(_spec2)
++_spec2.loader.exec_module(_hdl)
++
++L4 (do this too, it is the reason L1 cannot help on its own): in
++`metabbo/meta_learning.py` `DiscreteDQNController.__init__`, change the default
++`update_freq: int = 10` -> `2` and `batch_size: int = 64` -> `16`. With
++the current defaults the controller needs >=70 generations for its FIRST
++gradient step while pop_size = 5*dim = 100 means one generation eats ~100
++evals, so the DQN never trains at all and no reward shaping can matter.
++Keep obs_dim = 6 and the tolerant `load()` (it skips shape-mismatched keys).
++The OLD rel-gain reward is retained inside dense_reward, so nothing is lost.
+ on f16, so the DQN has almost no gradient. Keep the reward CONTINUOUS and add
+ an explicit remaining-gap feature (log distance from `gbest_f` to the problem
+ optimum, or a progress/evals ratio) so the policy can tell "still far from the
+diff --git a/hada_ext_dense_learn.py b/hada_ext_dense_learn.py
+new file mode 100644
+index 0000000..c7a5673
+--- /dev/null
++++ b/hada_ext_dense_learn.py
+@@ -0,0 +1,107 @@
++'''hada_ext_dense_learn.py -- dense learning signal + non-collapsing landings.
++
++Self-contained numpy-only helper for /hada/metabbo. Imported by file path from
++an appended snippet, so it never imports metabbo and cannot create a cycle.
++
++WHY THIS EXISTS (MEASURED: validate report.json = 0.97983, gen_27 train
++report = 0.99481):
++  validate: f3 0.9792 | f4 0.9761 | f6 1.0000 | f7 0.9952 | f9 0.9998 |
++            f16 0.9287   <- 0.7537 before polish-then-compare, so that
++                            mechanism WORKED and must be kept
++  train:    f15 0.9617 | f11 0.9972 | f10 0.9997 | f8 0.9999
++So the remaining gap is f16 (still ~0.07 short) plus f15/f4/f3.
++
++TWO REMAINING DEFECTS, both visible in the code, neither measured directly:
++
++1. LEARNING LAYER REWARD STILL COLLAPSES TO EXACTLY 0.
++   optimize() computes, once per generation:
++       if gbest_f < prev_gbest_f: improved = min(1,10*rel) + 0.1
++       else:                      improved = 0.0        <-- most steps
++   gbest improves only a few times per run, so replay is almost all
++   zero-reward transitions. dense_reward adds a bounded population-progress
++   term (mean population fitness improves far more often than gbest) and a
++   stall penalty, keeping the improvement shaping and clamping to [-0.6,1.2].
++
++2. THE DQN VERY LIKELY NEVER TRAINS AT ALL.
++   store_reward runs once per generation; _train_step only when
++   step_count % update_freq == 0 AND len(replay_buffer) >= batch_size. With
++   update_freq=10, batch_size=64 a run needs >=70 generations before its first
++   gradient step, and pop_size = 5*dim = 100 for dim 20 spends ~100 evals per
++   generation, so a run is far shorter than that. Lower BOTH to 2 and 16 in
++   the wiring. (Structural count of the code, not a benchmark measurement.)
++
++3. LANDINGS COLLAPSE ONTO THE BOX BOUNDARY.
++   _explore_basins jumps with rng.randn(dim) * r * span then np.clip()s; the
++   Gaussian tails of the 0.60/0.40 rungs put much of their mass outside the
++   box and clip flattens it onto the edge. reflect() folds it back inside.
++
++MARKERS (a silent no-op must be visible from the next scores):
++  stats['hada_dense_learn'] = True       dense reward was actually used
++  stats['hada_reflect_landing'] = True   reflect() was used for landings
++'''
++
++import numpy as np
++
++HADA_DENSE_LEARN_VERSION = 1
++REFLECT_MARKER = 'hada_reflect_landing'
++
++
++def reflect(x, lb, ub):
++    '''Fold x back into the box instead of clipping mass onto the edge.'''
++    lb = np.asarray(lb, dtype=float)
++    ub = np.asarray(ub, dtype=float)
++    span = np.where(ub > lb, ub - lb, 1.0)
++    y = np.asarray(x, dtype=float).copy()
++    lo = y < lb
++    y[lo] = lb[lo] + (lb[lo] - y[lo]) % span[lo]
++    hi = y > ub
++    ub_b = np.broadcast_to(ub, y.shape)
++    sp_b = np.broadcast_to(span, y.shape)
++    y[hi] = ub_b[hi] - (y[hi] - ub_b[hi]) % sp_b[hi]
++    return np.clip(y, lb, ub)
++
++
++def dense_reward(prev_gbest, gbest, prev_mean=None, mean=None,
++                 stall=0.0, stall_limit=1.0, lo=-0.6, hi=1.2):
++    '''Per-generation reward that is almost never exactly zero.
++
++    improvement term (unchanged shaped one when gbest improves)
++    + bounded population-progress term + stall penalty; always finite.
++    '''
++    imp = 0.0
++    try:
++        pg = float(prev_gbest)
++        g = float(gbest)
++        if np.isfinite(pg) and np.isfinite(g) and g < pg:
++            rel = (pg - g) / (1.0 + abs(pg))
++            imp = float(min(1.0, 10.0 * max(0.0, rel))) + 0.1
++    except Exception:
++        imp = 0.0
++
++    pop_term = 0.0
++    try:
++        pm = float(prev_mean)
++        m = float(mean)
++        if np.isfinite(pm) and np.isfinite(m):
++            d = (pm - m) / (1.0 + abs(pm))
++            pop_term = float(max(-0.1, min(0.2, 5.0 * d)))
++    except Exception:
++        pop_term = 0.0
++
++    try:
++        sf = min(1.0, max(0.0, float(stall) / max(1.0, float(stall_limit))))
++    except Exception:
++        sf = 0.0
++    pen = -0.05 * sf
++
++    return float(max(lo, min(hi, imp + pop_term + pen)))
++
++
++def mark(stats, landed_reflect=False):
++    '''Idempotently stamp the helper markers into a stats dict.'''
++    if isinstance(stats, dict):
++        stats['hada_dense_learn'] = True
++        stats['hada_dense_learn_version'] = HADA_DENSE_LEARN_VERSION
++        if landed_reflect:
++            stats[REFLECT_MARKER] = True
++    return stats

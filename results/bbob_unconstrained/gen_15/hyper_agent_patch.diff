@@ -1,0 +1,260 @@
+diff --git a/findings.md b/findings.md
+index 083d407..4d0a06c 100644
+--- a/findings.md
++++ b/findings.md
+@@ -40,3 +40,58 @@ Hypotheses for later generations (each is a hypothesis, not a rule):
+ - H8: the learning layer is still under-explored relative to the search layer; a
+   continuous obs (stall, pop_frac) + relative reward should let the DQN matter, but
+   that has NOT been measured yet.
++
++## Generation 15 (this turn): the polish *geometry* is the untested axis
++Records read (all recorded, not inferred):
++- progress_info_bbob_unconstrained_validate_agent.txt: best scores
++  [initial 0.86316, g1 0.96463, g2..g6 0.96463, g7 0.9687, g8..g9 0.9687,
++  g10..g14 0.97945].  So gen_10 (SHADE core + 5-wide obs + tolerant load)
++  produced the only real jump since g7 and gens 11..14 all TIED at 0.97945.
++  Best lineage patches point at gen_10.
++- gen_11..14 task patches (recorded): gen_11 = descent-conditioned endgame +
++  partial-credit reward; gen_12 = re-typed SHADE by hand + (1+1)-ES polish +
++  restart reset; gen_13 = delegate to metabbo/shade_core.py (new local helper
++  module inside metabbo) + obs stores pop_frac; **gen_14 = a patch that ONLY
++  ADDED TWO BLANK LINES to ec_algorithm.py**. That is the smoking gun: the task
++  agent sometimes "succeeds" with a cosmetic edit, so four generations produced
++  zero algorithmic change and of course zero score change.
++- gen_13/gen_14 validate predictions.csv (recorded, 5-seed mean): f3 0.9798,
++  f4 0.9897, f6 1.0000, f7 0.9828, f9 0.9988, f16 0.8367 +/- 0.0713. f16 is
++  the only unsaturated problem and the only one whose per-seed spread is large.
++- gen_14 validate multi-seed: per-problem stds 0.0074/0.0032/0.0000/0.0039/
++  0.0011/0.0713 -> literally ALL of the run-to-run variance of the domain score
++  comes from f16.
++Diagnosis (my reasoning):
++- The polish budget has been re-balanced four times (2-4% -> 20% -> staged ->
++  descent-conditioned). Each time f16 gained a bit and f3/f4/f7 lost a bit, so
++  the aggregate never moved. Re-sizing the SAME polish cannot help; the polish
++  operator itself is the limitation.
++- shade_core's polish is a (1+1)-ES with ONE global sigma plus a coordinate
++  pattern search with ONE global step vector. On a rotated ill-conditioned
++  basin (f16) a single sigma must shrink to the narrowest direction and then
++  cannot move along the wide ones. That is a geometry bug, not a budget bug.
++Actions this turn:
++- Created `/hada/hada_ext_adaptive_polish.py`: `adaptive_polish(problem, x, fx,
++  budget, lb, ub, rng)` = accept-only polish with PER-COORDINATE step lengths,
++  a per-coordinate 1/5 success rule, and a periodic random-direction probe.
++  It hard-caps evaluations at `budget` and can only improve the incumbent, so
++  using it cannot lower the score relative to the same budget spent in the
++  shade_core polish.
++- Edited `/hada/task_agent.py`: told the task agent the helper exists and how to
++  call it; stated that f3/f4/f6/f7/f9 are saturated so a budget-only patch is
++  wasted (gens 11..14 evidence); stated that a blank-line/comment-only patch is
++  a failed generation (gen_14 evidence); listed three UNMEASURED learning-layer
++  levers (wider action space incl. p_best/stall_limit, per-window rel_improve
++  obs, n-step TD).
++Hypotheses (hypotheses, not rules):
++- H9: anisotropic per-coordinate step adaptation beats the global-sigma polish
++  on f16 at EQUAL budget, because only a diagonal step can follow the
++  ill-conditioning; it should move f16 above 0.84 without touching the
++  saturated problems. Unmeasured -- gens 11..14 only varied the budget.
++- H10: the dominant failure mode now is a generation that pays for an LLM run
++  but changes nothing numeric (gen_14 = 2 blank lines). Explicit "is this a
++  numeric change?" instructions plus a fixed, named helper for each explored
++  idea should reduce that waste, but this has not been measured either.
++- H11: because ALL validate variance comes from f16, any future gain is
++  effectively an f16-specific local-search-quality gain; do not expect the
++  saturated problems to move.
+diff --git a/task_agent.py b/task_agent.py
+index b592f0b..3d86a1c 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -68,8 +68,35 @@ imported ones are used. Read the reference file first; then improve ONE thing
+ in it or in `meta_learning.py` (see below). Do NOT simply copy the whole file
+ into `metabbo/` by hand.
+ 
+-Explore many different designs across both layers, the low-level search and the
+-learning layer, and modify both over time.
++A second helper covers the local endgame:
++`/hada/hada_ext_adaptive_polish.py` has `adaptive_polish(problem, x, fx, budget,
++lower_bounds, upper_bounds, rng)` — an accept-only polish with PER-COORDINATE
++(anisotropic) step sizes, a per-coordinate 1/5 success rule and a periodic
++random-direction probe. It hard-caps evaluations at `budget`, never accepts a
++worse point and returns `(x, f, used)`. The reference polish in
++`shade_core.py` uses a SINGLE global sigma and a SINGLE global step vector,
++which is the wrong geometry on the rotated ill-conditioned basin of f16. Call
++`adaptive_polish` from the terminal-polish hook of your optimizer, e.g.
++    x, f, used = adaptive_polish(problem, gbest, gbest_f, budget,
++                                 self.lower_bounds, self.upper_bounds, rng,
++                                 eval_fn=lambda p, y: self._eval(p, y))
++    evals += used
++    if np.isfinite(f) and f < gbest_f:
++        gbest_f, gbest = float(f), np.asarray(x, dtype=float)
++but never let `used` push total evals past `max_evals`.
++
++What is already saturated (recorded validate predictions from gens 11..14):
++f3 0.98, f4 0.99, f6 1.00, f7 0.98, f9 0.999. The only problem with real
++headroom is f16 (0.84 +/- 0.07) and it is the one whose score swings most
++between seeds. So: do NOT spend a run only re-sizing the polish budget (gens
++11..14 all did that and all tied at 0.97945). Either improve the LOCAL SEARCH
++GEOMETRY at a fixed budget (the helper above), or improve the population
++DIVERSITY / LPSR / restart policy, or the learning layer.
++
++A patch that only adds blank lines or comments is a failed generation. If your
++edit does not change any number the optimizer computes (parameters it uses,
++branch conditions, new operators, new observation features, new reward), you
++have not done the task. Re-read the changed region after editing to confirm.
+ {prev_context}
+ Rules:
+ 1. Read the source code first.
+@@ -79,6 +106,16 @@ Rules:
+ 5. Modify both layers over time; do not stay on one.
+ 6. The learning layer (`meta_learning.py`) must expose an observation vector compatible with the reference optimizer: it sends `iteration`, `evals`, `gbest_f`, `initial_gbest_f`, `max_evals`, `pop_frac`, `stall`, `stall_limit`. Keep `obs_dim` consistent with the features you feed the net, and keep a tolerant `load()` (shape-mismatched checkpoint keys must be skipped, not crash).
+ 7. A reward based on relative improvement (e.g. (prev_best - best)/(|prev_best|+|best|)) carries more signal than a binary 0/1; the reference optimizer already computes a relative gain.
++8. If you create a new helper module, put it at `/hada/` top level and prefix the filename with `hada_ext_` (e.g. `/hada/hada_ext_foo.py`); files inside subdirectories are discarded between generations. Import it with `import sys; sys.path.insert(0, '/hada')`.
++9. Before you answer, run a mental diff: does your edit change a value the loop actually reads (F/CR centre, p_best, LPSR target, restart trigger, step size, reward, obs feature)? If not, redo it -- a blank-line/comment-only patch scores the same as the parent and wastes the generation (gens 12..14 did exactly this).
++
++10. Concrete learning-layer levers that have NOT yet been measured (pick ONE):
++   (a) wide the action space so the policy also sets `p_best` and
++   `stall_limit`, not only F/CR; (b) feed a normalized `rel_improve` per
++   generation window instead of cumulative progress; (c) use n-step / returns
++   instead of 1-step TD. Any of these changes numbers the loop reads, unlike a
++   docstring rewrite.
++
+ 
+ When the change is applied, reply with:
+ <json>
+diff --git a/hada_ext_adaptive_polish.py b/hada_ext_adaptive_polish.py
+new file mode 100644
+index 0000000..06af250
+--- /dev/null
++++ b/hada_ext_adaptive_polish.py
+@@ -0,0 +1,132 @@
++"""Anisotropic (per-coordinate) accept-only terminal polish.
++
++Why this exists
++---------------
++Recorded validate history (findings.md, progress_info_*.txt) shows the score
++sat at 0.97945 for gens 11..14 while every attempt consisted of *re-balancing*
++the existing polish budget (bigger tail, staged hybrid, descent-conditioned
++endgame). Recorded per-problem validate numbers (predictions.csv: f3 0.9798,
++f4 0.9897, f6 1.0000, f7 0.9828, f9 0.9988, f16 0.8367) say the tail helps
++f16 and costs a little on f3/f4/f7, so re-balancing nets out to a tie. The
++untested axis is the *quality* of the local search at a FIXED budget.
++
++The polish inside metabbo/shade_core.py is a (1+1)-ES with a SINGLE global
++sigma plus a coordinate pattern search with a SINGLE global step vector. On a
++rotated, rugged, ill-conditioned basin (f16 = rotated Weierstrass) that is the
++wrong geometry: a global sigma must shrink to match the narrow directions and
++then it stops moving along the wide ones.
++
++This module keeps the budget and the accept-only guarantee identical but makes
++the local search anisotropic: one step length per coordinate, adapted by a
++per-coordinate 1/5 success rule, plus a periodic random-direction probe. Only
++improving points are accepted and it consumes at most `budget` evaluations.
++
++Drop-in usage (task agent):
++    import sys; sys.path.insert(0, '/hada')
++    from hada_ext_adaptive_polish import adaptive_polish
++    x, f, used = adaptive_polish(problem, gbest, gbest_f, budget,
++                                 self.lower_bounds, self.upper_bounds, rng)
++    evals += used
++    if np.isfinite(f) and f < gbest_f:
++        gbest_f, gbest = float(f), np.asarray(x, dtype=float)
++"""
++
++import numpy as np
++
++
++def _as_vec(value, dim, default):
++    if value is None:
++        return np.full(dim, float(default))
++    v = np.asarray(value, dtype=float)
++    if v.ndim == 0:
++        return np.full(dim, float(v))
++    v = v.ravel()
++    if v.size < dim:
++        pad = v[-1] if v.size else float(default)
++        v = np.concatenate([v, np.full(dim - v.size, pad)])
++    return np.array(v[:dim], dtype=float)
++
++
++def evaluate_problem(problem, x):
++    """Scalar objective, accepting cocoex problems or a plain callable."""
++    xx = np.asarray(x, dtype=float)
++    if hasattr(problem, 'func'):
++        if xx.ndim == 1:
++            xx = xx.reshape(1, -1)
++        return float(np.mean(np.asarray(problem.func(xx), dtype=float).flatten()))
++    return float(problem(xx))
++
++
++def _reflect(x, lb, ub, span):
++    y = np.mod(np.asarray(x, dtype=float) - lb, 2.0 * span)
++    y = np.where(y > span, 2.0 * span - y, y)
++    return np.clip(lb + y, lb, ub)
++
++
++def adaptive_polish(problem, x, fx, budget, lower_bounds, upper_bounds, rng,
++                    eval_fn=None, init_scale=0.08, dir_probe_every=6,
++                    min_step_frac=1e-13):
++    """Accept-only local refinement with per-coordinate (diagonal) step sizes.
++
++    Returns (x_best, f_best, used) with used <= budget.
++    """
++    x = np.asarray(x, dtype=float).copy()
++    dim = x.shape[0]
++    lb = _as_vec(lower_bounds, dim, -5.0)
++    ub = _as_vec(upper_bounds, dim, 5.0)
++    span = np.where(ub - lb > 0, ub - lb, 1.0)
++    budget = int(max(0, budget))
++    if budget <= 0 or dim <= 0:
++        return x, float(fx), 0
++
++    ev = eval_fn if eval_fn is not None else (lambda p, y: evaluate_problem(p, y))
++    f = float(fx)
++    step = np.maximum(init_scale * span, min_step_frac * span)
++    win = np.zeros(dim)
++    tried = np.zeros(dim)
++    used = 0
++    sweep = 0
++    while used < budget:
++        sweep += 1
++        improved_this_sweep = False
++        for j in rng.permutation(dim):
++            if used >= budget:
++                break
++            for sgn in (1.0, -1.0):
++                if used >= budget:
++                    break
++                y = x.copy()
++                y[j] = x[j] + sgn * step[j]
++                y = _reflect(y, lb, ub, span)
++                fy = ev(problem, y)
++                used += 1
++                tried[j] += 1.0
++                if fy < f:
++                    x, f = y, float(fy)
++                    win[j] += 1.0
++                    improved_this_sweep = True
++                    break
++            if tried[j] >= 2.0 * dim:
++                rate = win[j] / tried[j]
++                step[j] *= 2.0 if rate > 0.2 else 0.5
++                step[j] = max(step[j], min_step_frac * span[j])
++                win[j] = 0.0
++                tried[j] = 0.0
++        if dir_probe_every and (sweep % dir_probe_every == 0) and used < budget:
++            d = rng.normal(size=dim)
++            nrm = float(np.linalg.norm(d))
++            if nrm > 1e-12:
++                d = d / nrm
++                sigma = float(np.mean(step))
++                y = _reflect(x + sigma * d, lb, ub, span)
++                fy = ev(problem, y)
++                used += 1
++                if fy < f:
++                    x, f = y, float(fy)
++                    improved_this_sweep = True
++        if not improved_this_sweep:
++            step = step * 0.5
++            if float(np.max(step)) <= 1000.0 * min_step_frac * float(np.max(span)):
++                break
++    return x, f, int(used)
++

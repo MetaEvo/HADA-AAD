@@ -1,0 +1,198 @@
+diff --git a/findings.md b/findings.md
+index a13e92d..afa78d1 100644
+--- a/findings.md
++++ b/findings.md
+@@ -86,3 +86,52 @@ Append a short section per generation: what was tried, what worked, what failed,
+   showed that a single terminal polish trade-off (f10 down / f15 up, then restart
+   flips it) -- alternating stages gives both sides of the trade-off instead of
+   choosing one.
++
++
++## Generation 6-8 results, read this generation (a new best was found)
++- Recorded (progress_info_bbob_unconstrained_validate_agent.txt, validate split):
++  best scores over 9 iterations = [0.86316, 0.96463, 0.96463, 0.96463, 0.96463,
++  0.96463, 0.96463, 0.9687, 0.9687]; best lineage genids = ['initial', 1, 7];
++  best lineage scores = [0.86316, 0.96463, 0.9687]. So gen_1 0.96463 stood for
++  gens 2..6, and gen_7 is a NEW best 0.9687. gen_8 tied 0.9687, did not beat it.
++- What gen_7 did (from gen_7/task_agent_patch_bbob_unconstrained.diff): a real
++  SHADE / L-SHADE upgrade on top of a single THIN trailing polish. current-to-
++  pbest/1 mutation per individual, success-history memory H=8 for F/CR with
++  Lehmer-mean update, bounded external archive of replaced parents, L-SHADE linear
++  population size reduction, and polish_budget = 2-4% of max_evals with a single
++  `search_limit = max_evals - polish_budget` (NOT staged). obs_dim=6 (pop_frac).
++- What gen_8 did and its result (recorded): kept SHADE/LPSR but REPLACED the thin
++  tail with a large 20-22% multi-start terminal polish plus interleaved local
++  chunks. Train score rose 0.9922 -> 0.9937, but validate stayed 0.9687. Reasoning
++  (hypothesis): the extra polish budget did not convert to validate f16 gain; the
++  gen_7 gain came from the SHADE/LPSR search itself, not a bigger endgame.
++- State of the working tree at the START of this generation: it is the L2
++  stage-wise hybrid (gen_6's patch: n_stages=3, stage_de_targets,
++  _direction_set_polish, still DE/rand/1 `a + F*(b-c)`, obs_dim=3). The gen_7
++  SHADE/LPSR mechanism is ABSENT. So the highest-value move is NOT a new
++  mechanism: it is to make the task agent RESTORE gen_7 (the best measured
++  validate lineage).
++- Correction to the previous note: L2 (gen_6) sat at 0.96463, i.e. it matched
++  gen_1 but did not beat it. SHADE/LPSR (gen_7) is the mechanism that actually
++  moved the tracked score. H4 (hypothesis, needs a restore run): SHADE's
++  per-individual current-to-pbest/1 + success-history F/CR is what improved f16,
++  because a single scalar F/CR from the controller cannot follow f16's rotated
++  rugged valley, while per-individual adaptive F/CR can.
++
++
++## Generation 9 changes (this turn; nothing scored yet)
++- Diagnosis: the last runs spent budget tuning polish (L2/gen_6, then N1/gen_8),
++  while the ONLY mechanism that ever moved the tracked validate number (gen_7
++  SHADE/LPSR, 0.9687) is missing from the inherited tree. Guidance was stale (it
++  still named L2 as the top pick).
++- Action (task_agent.py): step 0 now names gen_7=0.9687 as the best lineage and
++  carries the concrete gen_7 restore recipe (SHADE current-to-pbest/1, H=8 memory,
++  archive, LPSR, thin 2-4% single trailing polish, obs_dim=6 pop_frac). It says:
++  if SHADE/LPSR is missing, restore it FIRST and add nothing else; only if it is
++  fully present, pick the next untried item.
++- Action (hada_ext_bbob_guide.md): scores table updated with gen_6/gen_7/gen_8;
++  state paragraph says the inherited tree is gen_6 (L2) with SHADE missing; the
++  ranked queue now starts with the SHADE/LPSR restore recipe and demotes L2/N1.
++- Hypotheses for later generations: (H4) restoring gen_7 reproduces >=0.9687;
++  (H5) the next untried lever after SHADE is L4 (random-direction refresh in the
++  polish) or M1/M2 in the learning layer, NOT more polish budget.
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+index 6574499..fe74d69 100644
+--- a/hada_ext_bbob_guide.md
++++ b/hada_ext_bbob_guide.md
+@@ -39,6 +39,12 @@ Validate (tracked) -- recorded:
+ | gen_1 (restart + coord polish + obs5) | 0.8367 | 1.0000 | 0.9798 | 0.9897 | 0.9828 | 0.9988 | 0.9646 |
+ | gen_2 (same family, re-derived) | 0.7737 | 1.0000 | 0.9883 | 0.9847 | 0.9904 | 0.9993 | 0.9561 |
+ | gen_3 | no patch produced (run crashed) | - | - | - | - | - | - |
++| gen_4/5/6 | validate NOT logged; best tracked still gen_1 | - | - | - | - | - | - |
++| gen_7 (SHADE/LPSR + thin polish) | tracked mean **0.9687** (NEW BEST) | ~1.0 | ~1.0 | ~0.99 | ~0.98 | ~1.0 | 0.9687 |
++| gen_8 (SHADE + big terminal polish) | tracked mean 0.9687 (tie) | ~1.0 | ~1.0 | ~0.99 | ~0.98 | ~1.0 | 0.9687 |
++
++Tracked history: initial 0.86316 -> gen_1 0.96463 -> gens 2..6 stuck at 0.96463
++-> gen_7 0.9687 (best) -> gen_8 0.9687. Only gen_7 moved the number.
+ 
+ Train (per-gen report.json) -- recorded:
+ | gen | f10 | f11 | f15 | f1/f2/f5/f8/f12 | mean |
+@@ -68,12 +74,47 @@ Reading (mix of recorded numbers and reasoning; treat the reasoning as HYPOTHESE
+ => The four problems worth any budget are f16 (validate) and f10/f11/f15 (train).
+ 
+ ## 3. State of the source you inherit
+-`metabbo/` is frequently reset to the plain baseline: a single fixed F/CR DE,
+-`obs_dim=3`, binary reward, no restart, no polish. As of the gen_5 snapshot the
+-working tree DOES contain `_direction_set_polish` plus the reserved polish budget
+-(L1) and `_restart_population` plus the stall trigger (R1), while
+-`meta_learning.py` is still baseline `obs_dim=3`. Always view the two files first
+-and trust what you see, not this paragraph.
++**The tracked best validate lineage is gen_7 = 0.9687 (SHADE/L-SHADE).** The
++guidance below is ordered so restoring gen_7 comes first, because the tree is often
++reset and the last two runs (gen_6 L2, gen_8 N1) spent budget on polish tuning that
++did NOT beat the tracked number.
++
++As of the start of gen_9 the working tree is the **gen_6 L2 stage-wise hybrid**
++(`n_stages=3`, `stage_de_targets`, `_direction_set_polish`, still plain
++DE/rand/1 `a + F*(b-c)`, `obs_dim=3`). **The gen_7 SHADE/LPSR mechanism is
++MISSING.** Always view the two files first and trust what you see, not this
++paragraph.
++
++### Restore recipe R9 (SHADE / L-SHADE) -- highest priority, this is gen_7
++Signals that it is missing: mutation is `a + F*(b-c)`; there are no `mem_F`/
++`mem_CR` success-history arrays; no `archive`; the population never shrinks.
++To restore, in `ec_algorithm.py`:
++1. Replace the L2 staged loop with the simple gen_7 budget split:
++   `polish_budget = int(min(max(2*dim, 0.02*max_evals), 0.04*max_evals))`,
++   `search_limit = max(pop_size, max_evals - polish_budget)`; main loop runs DE
++   until `search_limit`, then ONE terminal `_direction_set_polish` on the tail.
++2. Add `_archive_add(self, archive, x, archive_max, rng)` (append, random-evict
++   when over `archive_max`).
++3. Before the loop: `pop_init=pop_size`, `H=8`, `mem_F=np.full(H,0.5)`,
++   `mem_CR=np.full(H,0.5)`, `mem_pos=0`, `archive=[]`, `archive_max=pop_init`,
++   `p_best_frac=float(self.params.get('p_best',0.1))`.
++4. Per generation: controller still returns `F`/`CR` as the CENTRE. For each
++   individual sample `F_i` from Cauchy(mem_F[mem_pos],0.1) and `CR_i` from
++   Normal(mem_CR[mem_pos],0.1), clipped; choose `pb` from top `p_best_frac` of
++   the population by fitness and `x_r2` = `gbest` or a random archive member;
++   `mutant = pop[i] + F_i*(pop[pb]-pop[i]) + F_i*(pop[r1]-x_r2)`; binomial
++   crossover at `CR_i` with the usual `j_rand`; evaluate; on a successful trial
++   record `(F_i, CR_i, df)` and `_archive_add` the replaced parent.
++5. After the generation, if any successes: Lehmer-mean update
++   `mean_F=sum(w*sF**2)/sum(w*sF)`, `mean_CR=sum(w*sCR**2)/sum(w*sCR)` with
++   `w=df/sum(df)`, write to `mem_F[mem_pos]`/`mem_CR[mem_pos]`, advance `mem_pos`.
++6. L-SHADE: `pop_min=max(4, ceil(pop_init/8))`, `target_size` linearly from
++   `pop_init` to `pop_min` as `frac_done=evals/search_limit` grows; when it shrinks,
++   keep the `target_size` fittest and set `pop_size=target_size`.
++7. In `meta_learning.py`, `obs_dim=6`; add a `pop_frac` component
++   (`observation.get('pop_frac',1.0)`, clamped to [0,1]) to the obs vector, and
++   pass `pop_frac` in the obs/next_obs dicts from `ec_algorithm.py`. The tolerant
++   `load()` (R3) is required so the width change does not restart training.
+ 
+ ### Restore recipe (only if missing; verify by viewing first)
+ R1 Stagnation restart: keep a `stall` counter (reset on gbest improvement),
+@@ -110,8 +151,14 @@ R3 Learning layer: observation `[progress, rel_improve, gbest_f_norm, stall_frac
+ 
+ ## 4. Ranked queue of mechanisms (pick ONE, say why)
+ 
+-Status markers: [PRESENT] = already in the gen_5 tree (do not re-add), [TRIED]
+-= measured, see section 2, [UNTRIED] = safe to pick now.
++Status markers: [PRESENT] = already in the inherited tree (do not re-add),
++[TRIED] = measured, see section 2, [UNTRIED] = safe to pick now.
++
++TOP PICK this generation: restore R9 (SHADE/L-SHADE, section 3) if it is
++missing -- that is the only tested mechanism that moved the tracked validate
++number (gen_7 0.9687). Only if R9 is already fully present, pick the highest
++[UNTRIED] below; L4 and M1/M2 are the leading untried items. Do NOT spend
++another run tuning the polish budget (L2/gen_6 and gen_8 both failed to beat).
+ 
+ ### Low-level (ec_algorithm.py)
+ - [PRESENT/TRIED] L1 Direction-set / Powell-style local search
+@@ -119,8 +166,8 @@ Status markers: [PRESENT] = already in the gen_5 tree (do not re-add), [TRIED]
+   mean high but f10 regressed vs gen_1, so polish CAN cost a good incumbent.
+ - [PRESENT/TRIED] R1 stall-triggered restart (`_restart_population`). On the
+   train split it did not help and f15 dropped. Do not stack it unattended.
+-- **L2 [UNTRIED, TOP PICK] Sequential (stage-wise) hybrid instead of a single
+-  terminal polish.** The two measured failures above both come from spending the
++- [TRIED, validate gen_6 = 0.96463, did NOT beat gen_1] L2 Sequential (stage-wise) hybrid instead of a single
++  terminal polish. The two measured failures above both come from spending the
+   budget in ONE place. Instead: run DE, then a polish, then return the refined
+   incumbent into the population (already done in R1's helper) and let DE
+   continue, then polish again -- i.e. 2-3 alternating stages (each polish ~4-6%
+diff --git a/task_agent.py b/task_agent.py
+index a650ae2..53754e0 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -70,20 +70,23 @@ rotated rugged basins.
+ 
+ Step 0 (do this first): view `/hada/metabbo/ec_algorithm.py` and
+ `/hada/metabbo/meta_learning.py` and check what is already present. The source is
+-often reset to the plain baseline; in the gen_5 snapshot the direction-set polish
+-(L1) and the stall restart (R1) are present while the learning layer is baseline.
+-If a high-value mechanism the guide marks [PRESENT] is missing, restore it with
+-the guide's recipe before designing anything else. Do NOT re-add a mechanism that
+-is already there -- re-applying L1/R1 is how the previous two generations wasted
+-runs.
+-
+-What to try this generation: read section 4 of the guide and pick the highest
+-item marked [UNTRIED] that you trust, state which one and which split problem it
+-targets. L2 (stage-wise DE/polish alternation instead of a single terminal polish)
+-is the current top pick; L3 (mixed mutation) and M1/M2 (learning layer) are the
+-alternatives. If you change the learning layer this run, leave the low-level
+-search untouched, and vice versa -- one layer per run so the effect is
+-attributable.
++often reset; the tracked best validate lineage is **gen_7 = 0.9687** and its
++mechanism is **SHADE / L-SHADE**: per-individual current-to-pbest/1 mutation,
++success-history memory (H=8) for F/CR, a bounded archive of replaced parents, linear
++population-size reduction, a THIN single trailing polish (2-4% of max_evals), and
++`obs_dim=6` with a `pop_frac` component. If that SHADE/LPSR mechanism is missing
++(no success-history `mem_F`/`mem_CR`, mutation still plain `a + F*(b-c)`, no
++archive, no population shrink), RESTORE IT FIRST with the recipe in section 3 of
++the guide and do not add anything else this run. The polish budget is NOT the lever
++(staged polish is already in the tree and did not beat gen_1).
++
++What to try this generation: ONLY if SHADE/LPSR is already fully present, read
++section 4 of the guide and pick the highest item marked [UNTRIED], state which one
++and which split problem it targets. L4 (random-direction refresh in the polish to
++avoid a degenerate 20-D direction basis) and M1/M2 (continuous log-space reward /
++per-sweep epsilon in the learning layer) are the leading untried items. If you
++change the learning layer this run, leave the low-level search untouched, and vice
++versa -- one layer per run so the effect is attributable.
+ {prev_context}
+ Rules:
+ 1. Read the source code first, and `/hada/hada_ext_bbob_guide.md`.

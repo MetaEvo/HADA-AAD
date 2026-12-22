@@ -1,0 +1,241 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 1655469..d5ca76d 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -125,9 +125,13 @@ class DEOptimizer:
+         span = np.where(ub > lb, ub - lb, 1.0)
+         x = np.asarray(x, dtype=float).copy()
+         f = float(f)
+-        sigma = 0.05 * span
++        # Fine start: 1% of the box span (the coarse 5% start never resolves the
++        # narrow Weierstrass / Rastrigin global basin) and a 1e-11-span floor so
++        # the incumbent can still be sharpened long after 1e-6 would have stopped.
++        sigma = 0.01 * span
+         wins = 0
+         trials = 0
++        no_win_rounds = 0
+         used = 0
+         while used < budget:
+             y = self._reflect(x + sigma * rng.randn(self.dim))
+@@ -137,15 +141,109 @@ class DEOptimizer:
+             if yf < f:
+                 x, f = y, float(yf)
+                 wins += 1
++                no_win_rounds = 0
+             if trials % (2 * self.dim) == 0:
+                 rate = wins / float(trials)
+                 sigma = sigma * (1.6 if rate > 0.2 else 0.6)
+-                sigma = np.maximum(sigma, 1.0e-12 * span)
++                sigma = np.maximum(sigma, 1.0e-11 * span)
++                sigma = np.minimum(sigma, 0.1 * span)
++                if wins == 0:
++                    no_win_rounds += 1
++                else:
++                    no_win_rounds = 0
+                 wins = 0
+                 trials = 0
++                if no_win_rounds >= 3:
++                    # Reheat (still accept-only) to escape a false minimum.
++                    sigma = np.minimum(0.08 * span, sigma * 4.0)
++                    no_win_rounds = 0
++        return x, f, used
++    def _fine_es_budgeted(self, problem, x, f, budget, rng, sigma0=0.01):
++        """Thin wrapper so basin-hop sub-polishes reuse the fine ES."""
++        return self._es_polish(problem, x, f, budget, rng)
++
++    def _basin_hop(self, problem, x, f, budget, rng):
++        """Accept-only basin hopping with a fine re-polish of each new basin.
++
++        The evolution phase can only refine the ONE basin it converged to. This
++        stage proposes controlled jumps of decreasing radius (0.75 -> 0.35 ->
++        0.15 -> 0.06 of the box span) and, whenever a jump lands on a better
++        point, immediately sharpens it with a short fine (1+1)-ES. Because the
++        incumbent is only replaced on improvement, the recorded score can never
++        decrease; the cost of a failed jump is one evaluation.
++        """
++        lb = np.asarray(self.lower_bounds, dtype=float)
++        ub = np.asarray(self.upper_bounds, dtype=float)
++        span = np.where(ub > lb, ub - lb, 1.0)
++        x = np.asarray(x, dtype=float).copy()
++        f = float(f)
++        radii = (0.75, 0.35, 0.15, 0.06)
++        used = 0
++        hop = 0
++        while used < budget:
++            r = radii[hop % len(radii)]
++            hop += 1
++            # Anisotropic jump: a random direction scaled per-dimension.
++            direction = rng.randn(self.dim)
++            nrm = float(np.linalg.norm(direction))
++            if nrm < 1e-12:
++                direction = np.ones(self.dim)
++                nrm = float(np.linalg.norm(direction))
++            cand = self._reflect(x + (r / nrm) * float(np.sqrt(self.dim)) * span * direction)
++            cf = evaluate_problem(problem, cand)
++            used += 1
++            if cf < f:
++                x, f = cand, float(cf)
++                remaining = budget - used
++                if remaining > 0:
++                    sub = int(min(remaining, max(8 * self.dim, 0.05 * self.max_evals)))
++                    x, f, u = self._fine_es_budgeted(problem, x, f, sub, rng, sigma0=0.02)
++                    used += u
++        return x, f, used
++
++    def _rotated_pattern_search(self, problem, x, f, budget, rng):
++        """Accept-only pattern search in a random orthonormal basis.
++
++        Coordinate search stalls on rotated / non-separable valleys (Rosenbrock,
++        Attractive Sector): the true descent direction is not axis aligned.
++        A QR factorisation of a random normal matrix gives a rotation, and the
++        same accept-only sweep is run along those directions.
++        """
++        lb = np.asarray(self.lower_bounds, dtype=float)
++        ub = np.asarray(self.upper_bounds, dtype=float)
++        span = np.where(ub > lb, ub - lb, 1.0)
++        a = rng.randn(self.dim, self.dim)
++        q, r = np.linalg.qr(a)
++        # Fix signs so the basis is deterministic given the rotation factor.
++        signs = np.where(np.diag(r) < 0.0, -1.0, 1.0)
++        basis = q * signs[None, :]
++        x = np.asarray(x, dtype=float).copy()
++        f = float(f)
++        step = 0.1 * span
++        floor = 1.0e-11 * float(np.max(span))
++        used = 0
++        while used < budget and float(np.max(step)) > floor:
++            improved = False
++            for d in rng.permutation(self.dim):
++                if used >= budget:
++                    break
++                direction = basis[:, d]
++                for sign in (1.0, -1.0):
++                    if used >= budget:
++                        break
++                    cand = self._reflect(x + sign * step[d] * direction)
++                    cf = evaluate_problem(problem, cand)
++                    used += 1
++                    if cf < f:
++                        x, f = cand, float(cf)
++                        improved = True
++                        break
++            if not improved:
++                step = step * 0.5
+         return x, f, used
+ 
+ 
++
+     def _restart_population(self, problem, pop, fitness, gbest, gbest_f, evals,
+                             search_limit, rng, pop_size):
+         """Elitist multi-start: keep the best individuals, re-seed the rest.
+@@ -204,8 +302,11 @@ class DEOptimizer:
+ 
+         pop_size = int(self.pop_size)
+         # Slice of the evaluation budget reserved for a final local polish.
++        # The terminal polish is now a genuinely strong multimodal refiner
++        # (fine ES + basin-hop), so it is worth a slightly larger slice of the
++        # budget: 18% instead of 12%, leaving 82% for the SHADE search phase.
+         polish_budget = int(min(max(2 * self.dim, 0.05 * self.max_evals),
+-                                0.12 * self.max_evals))
++                                0.18 * self.max_evals))
+         search_limit = max(pop_size, self.max_evals - polish_budget)
+         stall = 0
+         
+@@ -425,29 +526,45 @@ class DEOptimizer:
+             if evals >= search_limit:
+                 done = True
+ 
+-        # Terminal polish: an accept-only (1+1)-ES first (small basin
+-        # refinement on Weierstrass), then a coordinate pattern search. Both
+-        # never accept a worse point, so the score cannot go down.
+-        if evals < self.max_evals:
+-            remaining = self.max_evals - evals
+-            es_budget = int(min(remaining, 0.6 * polish_budget)) if polish_budget > 0 else 0
+-            if es_budget > 0:
+-                new_gbest, new_gbest_f, used = self._es_polish(
+-                    problem, gbest, gbest_f, es_budget, rng)
+-                evals += used
+-                if np.isfinite(new_gbest_f) and new_gbest_f < gbest_f:
+-                    gbest_f = float(new_gbest_f)
+-                    gbest = np.asarray(new_gbest, dtype=float)
+-        if polish_budget > 0 and evals < self.max_evals:
+-            remaining = self.max_evals - evals
+-            budget = int(min(remaining, polish_budget))
++        # Terminal polish: a strongly multimodal, accept-only stack of stages
++        # (fine ES -> basin-hop -> rotated pattern search -> coordinate search).
++        # None of the stages ever accepts a worse point, so the score can only
++        # go up, and every evaluation is still counted exactly once.
++        def _accept(new_x, new_f, used):
++            nonlocal gbest, gbest_f, evals
++            evals += used
++            if np.isfinite(new_f) and new_f < gbest_f:
++                gbest_f = float(new_f)
++                gbest = np.asarray(new_x, dtype=float)
++
++        # Stage 1: fine accept-only (1+1)-ES (narrow-basin refinement).
++        if evals < self.max_evals and polish_budget > 0:
++            budget = int(min(self.max_evals - evals, 0.35 * polish_budget))
+             if budget > 0:
+-                new_gbest, new_gbest_f, used = self._pattern_search(
++                nx, nf, used = self._es_polish(problem, gbest, gbest_f, budget, rng)
++                _accept(nx, nf, used)
++
++        # Stage 2: basin-hop to a DIFFERENT basin, re-polishing each landing.
++        if evals < self.max_evals and polish_budget > 0:
++            budget = int(min(self.max_evals - evals, 0.40 * polish_budget))
++            if budget > 0:
++                nx, nf, used = self._basin_hop(problem, gbest, gbest_f, budget, rng)
++                _accept(nx, nf, used)
++
++        # Stage 3: rotated-basis pattern search (non-separable / rotated valleys).
++        if evals < self.max_evals and polish_budget > 0:
++            budget = int(min(self.max_evals - evals, 0.15 * polish_budget))
++            if budget > 0:
++                nx, nf, used = self._rotated_pattern_search(
+                     problem, gbest, gbest_f, budget, rng)
+-                evals += used
+-                if np.isfinite(new_gbest_f) and new_gbest_f < gbest_f:
+-                    gbest_f = float(new_gbest_f)
+-                    gbest = np.asarray(new_gbest, dtype=float)
++                _accept(nx, nf, used)
++
++        # Stage 4: remaining budget goes to the coordinate pattern search.
++        if polish_budget > 0 and evals < self.max_evals:
++            budget = int(min(self.max_evals - evals, polish_budget))
++            if budget > 0:
++                nx, nf, used = self._pattern_search(problem, gbest, gbest_f, budget, rng)
++                _accept(nx, nf, used)
+ 
+         self.stats = {
+             'gbest': gbest.tolist(),
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index b56927c..0bf1700 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -219,10 +219,25 @@ class DiscreteDQNController(ParamController):
+             return
+ 
+         next_obs_tensor = self._obs_to_tensor(next_observation)
++
++        # Shaped training signal: the low-level search already reports a
++        # relative-improvement reward in [0, 1.1]. On multimodal problems that
++        # signal is 0 for long stretches, so the controller learns nothing.
++        # Subtracting a small term proportional to the stagnation fraction
++        # gives the Q-network a gradient that says "this action led to a
++        # stuck basin" without ever dominating an actual improvement.
++        shaped_reward = float(reward)
++        if not done:
++            stall = float(next_observation.get('stall', 0.0) or 0.0)
++            stall_limit = float(next_observation.get('stall_limit', 0.0) or 0.0)
++            if stall_limit > 0.0 and stall > 0.0:
++                stall_frac = min(1.0, stall / max(1.0, stall_limit))
++                shaped_reward -= 0.05 * stall_frac
++
+         transition = (
+             self._last_obs_tensor.clone(),
+             self._last_action_idx,
+-            reward,
++            shaped_reward,
+             next_obs_tensor.clone(),
+             done
+         )

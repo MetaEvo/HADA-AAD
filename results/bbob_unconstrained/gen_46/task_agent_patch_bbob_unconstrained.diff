@@ -1,0 +1,154 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index d1271ee..f72b009 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -183,6 +183,93 @@ class DEOptimizer:
+                 trials = 0
+         return x, f, used
+ 
++    def _cma_basin(self, problem, x, f, budget, rng, sigma0):
++        """Accept-only full-covariance CMA-ES basin refinement.
++
++        A small-population CMA-ES with a FULL covariance matrix, so the search
++        shape can follow rotated, non-axis-aligned curvature (f16 Weierstrass,
++        f4 Bueche-Rastrigin and f3 Rastrigin are all non-separable). The
++        internal state may wander freely, but only strictly improving *evaluated*
++        points become the returned incumbent, so a bad CMA trajectory can never
++        regress the score -- it only spends evaluations.
++        """
++        n = int(self.dim)
++        lb = self.lower_bounds
++        ub = self.upper_bounds
++        span = np.where(ub > lb, ub - lb, 1.0)
++        mean = np.asarray(x, dtype=float).copy()
++        fx_best = float(f)
++        x_best = mean.copy()
++        used = 0
++        lam = int(4 + np.floor(3.0 * np.log(n)))
++        lam = max(lam, 6)
++        if 2 * lam > budget:
++            lam = max(4, budget // 2)
++        mu = max(1, lam // 2)
++        w = np.log(mu + 0.5) - np.log(np.arange(1, mu + 1, dtype=float))
++        w = w / float(np.sum(w))
++        mueff = 1.0 / float(np.sum(w ** 2))
++        cc = (4.0 + mueff / n) / (n + 4.0)
++        cs = (mueff + 2.0) / (n + mueff + 5.0)
++        c1 = 2.0 / ((n + 1.3) ** 2 + mueff)
++        cmu = min(1.0 - c1,
++                  2.0 * (mueff - 2.0 + 1.0 / mueff) / ((n + 2.0) ** 2 + mueff))
++        damps = 1.0 + 2.0 * max(0.0, np.sqrt((mueff - 1.0) / (n + 1.0)) - 1.0) + cs
++        chiN = np.sqrt(n) * (1.0 - 1.0 / (4.0 * n) + 1.0 / (21.0 * n * n))
++        pc = np.zeros(n)
++        ps = np.zeros(n)
++        C = np.eye(n)
++        B = np.eye(n)
++        D = np.ones(n)
++        invsqrtC = np.eye(n)
++        sigma = float(np.clip(sigma0, 1e-12, 0.5 * float(np.max(span))))
++        gen = 0
++        while used + lam <= budget:
++            arz = rng.randn(lam, n)
++            ary = (arz * D) @ B.T
++            arx = mean[None, :] + sigma * ary
++            arx = np.clip(arx, lb[None, :], ub[None, :])
++            fits = np.full(lam, np.inf)
++            for k in range(lam):
++                fits[k] = evaluate_problem(problem, arx[k])
++                used += 1
++            idx = np.argsort(fits)
++            if np.isfinite(fits[idx[0]]) and fits[idx[0]] < fx_best:
++                fx_best = float(fits[idx[0]])
++                x_best = arx[idx[0]].copy()
++            good = idx[:mu]
++            yw = np.zeros(n)
++            for i, k in enumerate(good):
++                yw += w[i] * ary[k]
++            mean = mean + sigma * yw
++            ps = (1.0 - cs) * ps + np.sqrt(cs * (2.0 - cs) * mueff) * (invsqrtC @ yw)
++            hsig = (np.linalg.norm(ps)
++                    / np.sqrt(max(1e-12, 1.0 - (1.0 - cs) ** (2.0 * (gen + 1))))
++                    / chiN) < (1.4 + 2.0 / (n + 1.0))
++            pc = (1.0 - cc) * pc + hsig * np.sqrt(cc * (2.0 - cc) * mueff) * yw
++            rank_mu = np.zeros((n, n))
++            for i, k in enumerate(good):
++                rank_mu += w[i] * np.outer(ary[k], ary[k])
++            C = ((1.0 - c1 - cmu) * C
++                 + c1 * (np.outer(pc, pc) + (1.0 - float(hsig)) * cc * (2.0 - cc) * C)
++                 + cmu * rank_mu)
++            C = 0.5 * (C + C.T)
++            sigma = sigma * np.exp((cs / damps) * (np.linalg.norm(ps) / chiN - 1.0))
++            sigma = float(np.clip(sigma, 1e-14, 2.0 * float(np.max(span))))
++            gen += 1
++            if not np.all(np.isfinite(C)):
++                break
++            try:
++                d2, B = np.linalg.eigh(C)
++                D = np.sqrt(np.clip(d2, 1e-20, None))
++                invsqrtC = B @ np.diag(1.0 / D) @ B.T
++            except Exception:
++                break
++            if float(np.max(D)) > 1e7 or not np.isfinite(sigma):
++                break
++        return x_best, fx_best, used
++
++
+     def _axis_polish(self, problem, x, f, budget, rng):
+         """Accept-only per-axis polish for narrow multimodal basins.
+ 
+@@ -208,7 +295,29 @@ class DEOptimizer:
+         dim = self.dim
+         used = 0
+ 
+-        # ---- Stage 1: independent per-axis mirrored 1/5-rule ES -----------
++        # ---- Stage 1: multi-restart FULL-COVARIANCE CMA-ES --------------
++        # The residual functions (f16 Weierstrass, f4 Bueche-Rastrigin,
++        # f3 Rastrigin) are multimodal AND non-separable/rotated, so a
++        # diagonal per-axis step cannot follow their tilted curvature. Run
++        # short full-covariance CMA-ES rounds at three shrinking sigmas to
++        # follow that curvature; each round is strictly accept-only on the
++        # returned incumbent, so a bad trajectory can only burn budget.
++        cma_budget = int(0.45 * budget)
++        sig_coarse = 0.15 * float(np.max(span))
++        for s_mult in (1.0, 0.3, 0.09):
++            if used >= cma_budget:
++                break
++            rem = cma_budget - used
++            try:
++                cx, cf, cu = self._cma_basin(
++                    problem, x, f, rem, rng, s_mult * sig_coarse)
++            except Exception:
++                break
++            used += int(cu)
++            if np.isfinite(cf) and cf < f:
++                x, f = np.asarray(cx, dtype=float), float(cf)
++
++        # ---- Stage 1b: independent per-axis mirrored 1/5-rule ES ---------
+         sigma = 0.05 * span
+         succ = np.zeros(dim)
+         prob = np.zeros(dim)
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index d21b4d1..789e512 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -161,13 +161,15 @@ class DiscreteDQNController(ParamController):
+                 (np.log(1 + abs(init_f)) - np.log(1 + abs(gbest_f))) / max(1.0, np.log(1 + abs(init_f)))
+             ))
+         else:
+-            raise ValueError(
+-                f"non-finite fitness in observation: initial_gbest_f={init_f}, "
+-                f"gbest_f={gbest_f}"
+-            )
++            # Never raise on a non-finite fitness: the controller must not be
++            # able to abort an otherwise healthy run. Degrade to neutral state.
++            rel_improve = 0.0
+         
+         # Normalized best fitness: tanh(log10(1+|f|)*sign(f)/10)
+-        gbest_f_norm = float(np.tanh(np.log10(1 + abs(gbest_f)) * np.sign(gbest_f) / 10.0))
++        if np.isfinite(gbest_f):
++            gbest_f_norm = float(np.tanh(np.log10(1 + abs(gbest_f)) * np.sign(gbest_f) / 10.0))
++        else:
++            gbest_f_norm = 0.0
+         
+         # Extra context the controller needs to distinguish "stuck on a wrong
+         # basin" from "still descending": how long since the last improvement

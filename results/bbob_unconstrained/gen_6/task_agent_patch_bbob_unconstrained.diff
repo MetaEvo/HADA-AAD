@@ -1,0 +1,117 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 42fd190..38734c1 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -160,13 +160,33 @@ class DEOptimizer:
+         ub = self.upper_bounds
+         span = ub - lb
+         span_safe = np.where(span > 0, span, 1.0)
+-        # Reserve a slice of the evaluation budget for a final local polish.
+-        # The endgame decides f16's RI score: its narrow rotated basin needs a
+-        # non-axis-aligned refinement and the DE alone leaves the incumbent
+-        # short of the optimum.
++        # The evaluation budget is split between the DE stages and the
++        # interleaved polish chunks defined in the main loop below.
++        # L2: stage-wise hybrid -- the reserved polish budget is split into k
++        # chunks that alternate with DE segments instead of being spent in one
++        # terminal polish. This gives f16 (validate: rotated rugged Weierstrass
++        # basin) more than one endgame pass along its valleys, while leaving
++        # ~88% of the budget to the DE that f10/f11/f15 need.
+         polish_budget = int(min(max(2 * self.dim, 0.05 * self.max_evals),
+                                 0.12 * self.max_evals))
+-        search_limit = max(pop_size, self.max_evals - polish_budget)
++        polish_budget = max(0, min(int(polish_budget), self.max_evals - pop_size))
++        n_stages = 3
++        # Budget after the initial population, split into k DE chunks and k
++        # polish chunks. The cumulative targets below are absolute total-eval
++        # counts (they include the polish that precedes each DE segment).
++        de_budget = max(1, self.max_evals - pop_size - polish_budget)
++        de_stage = max(1, de_budget // n_stages)
++        polish_chunk = max(0, polish_budget // n_stages)
++        stage_de_targets = []
++        t = pop_size
++        for s in range(n_stages):
++            t += de_stage
++            stage_de_targets.append(int(min(t, self.max_evals)))
++            t += polish_chunk
++        # The final DE stage stops one polish chunk short of the budget so the
++        # last polish still has a reserved tail to run.
++        stage_de_targets[-1] = int(self.max_evals - polish_chunk)
++        search_limit = stage_de_targets[0]
+         
+         effective_seed = seed if seed is not None else SEED
+         rng = np.random.RandomState(effective_seed)
+@@ -193,11 +213,51 @@ class DEOptimizer:
+         initial_population_positions = pop.copy()
+         initial_population_fitness = fitness.copy()
+ 
+-        # Main loop
++        # Main loop: stage-wise DE / polish alternation (L2).
+         iteration = 0
+         done = False
++        stage_idx = 0
++        polish_remaining = polish_budget
++        search_limit = stage_de_targets[0]
+         
+-        while not done and evals < search_limit:
++        while evals < self.max_evals:
++            # Stage boundary: the current DE segment is exhausted, so run one
++            # polish chunk and advance to the next DE stage. This is the L2
++            # alternation: DE -> polish -> DE -> polish -> DE -> polish.
++            if evals >= search_limit:
++                if polish_remaining > 0:
++                    # On the last stage boundary use whatever polish budget is
++                    # left, so the total polish spend matches polish_budget.
++                    if stage_idx + 1 >= n_stages:
++                        cap = polish_remaining
++                    else:
++                        cap = min(polish_remaining, polish_chunk)
++                    chunk = int(cap)
++                    remaining = self.max_evals - evals
++                    chunk = int(min(chunk, remaining)) if remaining > 0 else 0
++                    if chunk > 0:
++                        new_gbest, new_gbest_f, used = self._direction_set_polish(
++                            problem, gbest, gbest_f, chunk, rng)
++                        evals += used
++                        polish_remaining -= used
++                        if np.isfinite(new_gbest_f) and new_gbest_f < gbest_f:
++                            gbest_f = float(new_gbest_f)
++                            gbest = np.asarray(new_gbest, dtype=float)
++                            # Feed the refined incumbent back into the DE
++                            # population so the next stage builds on it.
++                            worst = int(np.argmax(fitness))
++                            pop[worst] = gbest.copy()
++                            fitness[worst] = gbest_f
++                if stage_idx + 1 < n_stages:
++                    stage_idx += 1
++                    search_limit = stage_de_targets[stage_idx]
++                    if search_limit <= evals:
++                        search_limit = min(self.max_evals,
++                                           max(evals, stage_de_targets[-1]))
++                else:
++                    break
++                continue
++
+             iteration += 1
+             params = dict(self.params)
+             if self.controller is not None:
+@@ -262,14 +322,17 @@ class DEOptimizer:
+             
+             done = (evals >= search_limit)
+ 
++        # Safety net: if any polish budget survived the staged loop (e.g. a
++        # stage boundary was skipped), spend it on a terminal polish of the
++        # incumbent here. The staged loop normally consumes it first.
+         # Endgame: spend the reserved budget on a direction-set polish of the
+         # incumbent. Only accepted improvements are kept, so saturated problems
+         # (f3/f6/f7/f9) cannot regress, while the non-axis-aligned moves give
+         # f16 a chance to follow its rotated valleys the last stretch to the
+         # optimum.
+-        if polish_budget > 0 and evals < self.max_evals:
++        if polish_remaining > 0 and evals < self.max_evals:
+             remaining = self.max_evals - evals
+-            budget = int(min(remaining, polish_budget))
++            budget = int(min(remaining, polish_remaining))
+             if budget > 0:
+                 new_gbest, new_gbest_f, used = self._direction_set_polish(
+                     problem, gbest, gbest_f, budget, rng)

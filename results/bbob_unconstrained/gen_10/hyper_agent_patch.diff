@@ -1,0 +1,409 @@
+diff --git a/findings.md b/findings.md
+index d859885..083d407 100644
+--- a/findings.md
++++ b/findings.md
+@@ -2,4 +2,41 @@
+ 
+ Knowledge accumulated across generations. Read this before planning changes.
+ 
+-Append a short section per generation: what was tried, what worked, what failed, and the reasoning behind each conclusion.
+\ No newline at end of file
++Append a short section per generation: what was tried, what worked, what failed, and the reasoning behind each conclusion.
++
++## Generation 10 (this turn): stop re-typing SHADE, ship a reference module
++Records read:
++- Tracked validate history (progress_info_*.txt, recorded): initial 0.86316 ->
++  gen_1 0.96463 -> gens 2..6 0.96463 -> gen_7 0.9687 (BEST) -> gens 8,9 0.9687.
++  Only gen_7 ever moved the number; its mechanism was SHADE/L-SHADE + thin polish.
++- gen_9 report.json (recorded) is the TRAIN split mean 0.9953; the tracked validate
++  stays 0.9687. Per-problem validate predictions (recorded, /outputs/bbob_
++  unconstrained_eval_validate/predictions.csv): f3 0.986, f4 0.977, f6 1.000,
++  f7 0.992, f9 0.9998, **f16 0.7317**. So f16 (rotated rugged Weierstrass) is the
++  only problem with headroom; the other five validate problems are saturated.
++- Root cause of slow progress (my reasoning, not a recorded score): every gen the
++  tree is reset to the plain DE/rand/1 baseline, and the best-known SHADE mechanism
++  had to be re-typed from prose. Gens 8 and 9 both produced patches that moved
++  AWAY from SHADE (bigger polish, staged hybrid) and tied 0.9687 -- effort was spent
++  rebuilding rather than improving.
++Action this turn:
++- Created `/hada/hada_ext_de_reference.py`: a complete, runnable, numpy-only SHADE/
++  L-SHADE DE (DEOptimizer + evaluate_problem) with current-to-pbest/1, H=8 success-
++  history F/CR, external archive, linear population-size reduction (LPSR), BIPOP-ish
++  stagnation restarts, thin 2-4% accept-only terminal polish, and it hands the
++  controller obs keys: iteration, evals, gbest_f, initial_gbest_f, max_evals,
++  pop_frac, stall, stall_limit, plus a RELATIVE-gain reward.
++- Edited `/hada/task_agent.py`: the instruction now tells the task agent the reference
++  module exists and the PREFERRED first move is to make `metabbo/ec_algorithm.py`
++  delegate to it (import from /hada) instead of re-typing SHADE from prose; only
++  then improve ONE mechanism. Added rules 6/7 about obs contract + tolerant load()
++  and relative reward.
++Hypotheses for later generations (each is a hypothesis, not a rule):
++- H6: delegating ec_algorithm to the reference module reproduces >=0.9687 validate
++  and avoids the gens 8/9 regression where the agent drifted off SHADE.
++- H7: because f16 is the only unsaturated validate problem, future gains must come
++  from f16-specific mechanisms (rotated-valley local search / larger LPSR restarts /
++  per-individual F/CR), not from more polish budget on the saturated f3/f4/f6/f7/f9.
++- H8: the learning layer is still under-explored relative to the search layer; a
++  continuous obs (stall, pop_frac) + relative reward should let the DQN matter, but
++  that has NOT been measured yet.
+diff --git a/task_agent.py b/task_agent.py
+index 0b3b161..b592f0b 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -51,7 +51,25 @@ The files under `/hada/metabbo/`:
+ - `param_controller.py`: the abstract controller interface any learning layer must implement.
+ - `dqn_model.pt`: a saved checkpoint.
+ 
+-Explore many different designs across both layers, the low-level search and the learning layer, and modify both over time.
++IMPORTANT — a strong reference implementation already exists:
++`/hada/hada_ext_de_reference.py` contains a complete, runnable SHADE / L-SHADE
++DE (`DEOptimizer` + `evaluate_problem`) with success-history F/CR memory, an
++external archive, linear population-size reduction, BIPOP-ish stagnulation
++restarts and a thin accept-only terminal polish. This is the family that
++produced the best recorded validate score (gen_7 = 0.9687). The tree under
++`metabbo/` is usually reset to the plain DE/rand/1 baseline, so re-typing SHADE
++from prose wastes a run and often fails. PREFERRED first move: make
++`metabbo/ec_algorithm.py` delegate to it, e.g.
++    import sys
++    sys.path.insert(0, '/hada')
++    from hada_ext_de_reference import DEOptimizer, evaluate_problem  # noqa: F401
++and delete/rename the local baseline `DEOptimizer`/`evaluate_problem` defs so the
++imported ones are used. Read the reference file first; then improve ONE thing
++in it or in `meta_learning.py` (see below). Do NOT simply copy the whole file
++into `metabbo/` by hand.
++
++Explore many different designs across both layers, the low-level search and the
++learning layer, and modify both over time.
+ {prev_context}
+ Rules:
+ 1. Read the source code first.
+@@ -59,6 +77,8 @@ Rules:
+ 3. One coherent change; keep the code runnable and keep signatures matching their callers.
+ 4. Change only what is needed, and keep `domains/{domain}/` read-only: it defines how your algorithm is scored and must not be altered.
+ 5. Modify both layers over time; do not stay on one.
++6. The learning layer (`meta_learning.py`) must expose an observation vector compatible with the reference optimizer: it sends `iteration`, `evals`, `gbest_f`, `initial_gbest_f`, `max_evals`, `pop_frac`, `stall`, `stall_limit`. Keep `obs_dim` consistent with the features you feed the net, and keep a tolerant `load()` (shape-mismatched checkpoint keys must be skipped, not crash).
++7. A reward based on relative improvement (e.g. (prev_best - best)/(|prev_best|+|best|)) carries more signal than a binary 0/1; the reference optimizer already computes a relative gain.
+ 
+ When the change is applied, reply with:
+ <json>
+diff --git a/hada_ext_de_reference.py b/hada_ext_de_reference.py
+new file mode 100644
+index 0000000..781fa3e
+--- /dev/null
++++ b/hada_ext_de_reference.py
+@@ -0,0 +1,315 @@
++"""Reference SHADE/L-SHADE DE for bbob_unconstrained (targets f16).
++
++Dependency-light (numpy only). Self-contained so `metabbo/ec_algorithm.py` can
++delegate to it instead of re-typing ~200 lines of SHADE prose every generation:
++
++    import sys, os
++    sys.path.insert(0, '/hada')
++    from hada_ext_de_reference import DEOptimizer, evaluate_problem  # noqa
++
++Components: current-to-pbest/1 mutation, success-history F/CR memory (H=8),
++archive of replaced parents, L-SHADE linear population size reduction,
++BIPOP-ish stagnation restarts and a thin accept-only terminal polish.
++"""
++
++from typing import Optional, Dict, Any, Tuple
++import numpy as np
++
++
++def evaluate_problem(problem, x):
++    if not isinstance(x, np.ndarray):
++        x = np.asarray(x, dtype=float)
++    if hasattr(problem, 'func'):
++        if x.ndim == 1:
++            x = x.reshape(1, -1)
++        return float(np.mean(np.asarray(problem.func(x)).flatten()))
++    return float(problem(x))
++
++
++def _lpsr_target(pop_init, pop_min, evals, max_evals):
++    frac = min(1.0, max(0.0, float(evals) / max(1.0, float(max_evals))))
++    return int(max(pop_min, round(pop_init - (pop_init - pop_min) * frac)))
++
++
++
++def _direction_set_polish(problem, x, fx, budget, rng, lb, ub):
++    """Thin accept-only pattern search along axes plus a few random directions."""
++    dim = x.shape[0]
++    span = np.where(ub - lb > 0, ub - lb, 1.0)
++    step = 0.2 * span
++    dirs = [np.eye(dim)[j] for j in range(dim)]
++    for _ in range(min(4, dim)):
++        d = rng.normal(size=dim)
++        d = d / (np.linalg.norm(d) + 1e-12)
++        dirs.append(d)
++    used = 0
++    while used < budget:
++        improved = False
++        for d in dirs:
++            if used >= budget:
++                break
++            for sgn in (1.0, -1.0):
++                if used >= budget:
++                    break
++                y = np.clip(x + sgn * step * d, lb, ub)
++                fy = evaluate_problem(problem, y)
++                used += 1
++                if fy < fx:
++                    x, fx = y, fy
++                    improved = True
++                    break
++        if not improved:
++            step *= 0.5
++            if float(np.max(step)) < 1e-12:
++                break
++    return x, fx, used
++
++
++class DEOptimizer:
++    """SHADE / L-SHADE DE with BIPOP-ish restarts and a thin terminal polish.
++
++    params / controller step keys honoured:
++      'F', 'CR' (optional global overrides), 'p_best' (fraction),
++      'stall_limit' (gens without gbest gain before a restart),
++      'max_restarts'.
++    The controller also receives pop_frac, stall, stall_limit in its obs.
++    """
++
++    def __init__(self, dim, lower_bounds, upper_bounds, max_evals,
++                 params=None, controller=None, swarm_size=None):
++        self.dim = int(dim)
++        if lower_bounds is not None:
++            self.lower_bounds = np.asarray(lower_bounds, dtype=float)
++            if self.lower_bounds.ndim == 0:
++                self.lower_bounds = np.full(self.dim, float(self.lower_bounds))
++        else:
++            self.lower_bounds = -5.0 * np.ones(self.dim)
++        if upper_bounds is not None:
++            self.upper_bounds = np.asarray(upper_bounds, dtype=float)
++            if self.upper_bounds.ndim == 0:
++                self.upper_bounds = np.full(self.dim, float(self.upper_bounds))
++        else:
++            self.upper_bounds = 5.0 * np.ones(self.dim)
++        self.max_evals = int(max_evals)
++        self.params = dict(params) if params is not None else {}
++        self.controller = controller
++        self.stats = {}
++        self.pop_size = int(swarm_size) if swarm_size is not None else max(10, 5 * self.dim)
++
++    def optimize(self, problem, x0=None, train=True, seed=None):
++        if self.controller is not None:
++            self.controller.reset({'dim': self.dim, 'lower': self.lower_bounds,
++                                   'upper': self.upper_bounds, 'max_evals': self.max_evals})
++
++        lb, ub, dim = self.lower_bounds, self.upper_bounds, self.dim
++        pop_init = max(6, int(self.pop_size))
++        pop_min = max(4, int(0.15 * pop_init))
++        rng = np.random.RandomState(seed if seed is not None else 0)
++
++        polish_budget = int(min(max(2 * dim, 0.02 * self.max_evals), 0.04 * self.max_evals))
++        polish_budget = max(0, min(polish_budget, self.max_evals - pop_init))
++        de_budget = self.max_evals - polish_budget
++
++        pop = rng.uniform(lb, ub, (pop_init, dim))
++        if x0 is not None:
++            x0 = np.asarray(x0, dtype=float).flatten()[:dim]
++            if x0.size == dim:
++                pop[0] = np.clip(x0, lb, ub)
++        fitness = np.full(pop_init, np.inf)
++        evals = 0
++        for i in range(pop_init):
++            if evals >= de_budget:
++                break
++            fitness[i] = evaluate_problem(problem, pop[i])
++            evals += 1
++
++        best_idx = int(np.argmin(fitness))
++        gbest_f = float(fitness[best_idx])
++        gbest = pop[best_idx].copy()
++        initial_gbest_f = float(gbest_f)
++        initial_positions = pop.copy()
++        initial_fitness = fitness.copy()
++
++        H = 8
++        mem_F = np.full(H, 0.5)
++        mem_CR = np.full(H, 0.5)
++        mem_pos = 0
++        archive = []
++        archive_max = pop_init
++
++        p_best = float(self.params.get('p_best', 0.1))
++        stall_limit = int(self.params.get('stall_limit', max(10, 3 * dim)))
++        stall = 0
++        restart_count = 0
++        max_restarts = int(self.params.get('max_restarts', 6))
++        iteration = 0
++
++        while evals < de_budget:
++            iteration += 1
++            ctrl = {}
++            if self.controller is not None:
++                obs = {'iteration': iteration, 'evals': evals, 'gbest_f': gbest_f,
++                       'initial_gbest_f': initial_gbest_f, 'max_evals': self.max_evals,
++                       'pop_frac': float(pop.shape[0]) / max(1.0, float(pop_init)),
++                       'stall': stall, 'stall_limit': stall_limit}
++                try:
++                    step_params = self.controller.step(obs)
++                except Exception:
++                    step_params = None
++                if isinstance(step_params, dict):
++                    ctrl = step_params
++
++            F_override = ctrl.get('F', self.params.get('F', None))
++            CR_override = ctrl.get('CR', self.params.get('CR', None))
++            p_best = float(min(0.5, max(0.02, float(ctrl.get('p_best', p_best))))) 
++
++            prev_gbest_f = gbest_f
++            n = pop.shape[0]
++
++            F_i = np.empty(n)
++            CR_i = np.empty(n)
++            for i in range(n):
++                if F_override is not None:
++                    F_i[i] = float(F_override)
++                else:
++                    fval = float(mem_F[rng.randint(H)] + 0.1 * np.tan(np.pi * (rng.random() - 0.5)))
++                    while fval <= 0.0:
++                        fval = float(mem_F[rng.randint(H)] + 0.1 * np.tan(np.pi * (rng.random() - 0.5)))
++                    F_i[i] = float(min(1.0, fval))
++                if CR_override is not None:
++                    CR_i[i] = float(CR_override)
++                else:
++                    CR_i[i] = float(min(1.0, max(0.0, mem_CR[rng.randint(H)] + 0.1 * rng.normal())))
++
++            order = np.argsort(fitness)
++            n_pbest = max(1, int(round(p_best * n)))
++            pbest_pool = order[:n_pbest]
++
++            trials = np.empty_like(pop)
++            for i in range(n):
++                pidx = int(pbest_pool[rng.randint(n_pbest)])
++                r1 = rng.randint(n)
++                while r1 == i:
++                    r1 = rng.randint(n)
++                if archive and rng.random() < 0.5:
++                    r2 = rng.randint(n + len(archive))
++                    if r2 < n:
++                        while r2 == r1 or r2 == i:
++                            r2 = rng.randint(n)
++                        x_r2 = pop[r2]
++                    else:
++                        x_r2 = archive[r2 - n]
++                else:
++                    r2 = rng.randint(n)
++                    while r2 == i:
++                        r2 = rng.randint(n)
++                    x_r2 = pop[r2]
++                x_r1 = pop[r1]
++                v = pop[i] + F_i[i] * (pop[pidx] - pop[i]) + F_i[i] * (x_r1 - x_r2)
++                j_rand = int(rng.randint(dim))
++                u = pop[i].copy()
++                for j in range(dim):
++                    if rng.random() < CR_i[j] or j == j_rand:
++                        u[j] = v[j]
++                trials[i] = np.clip(u, lb, ub)
++
++            s_F, s_CR, s_delta = [], [], []
++            for i in range(n):
++                if evals >= de_budget:
++                    break
++                trial_f = evaluate_problem(problem, trials[i])
++                evals += 1
++                if trial_f < fitness[i]:
++                    delta = fitness[i] - trial_f
++                    if delta > 0:
++                        s_F.append(F_i[i])
++                        s_CR.append(CR_i[i])
++                        s_delta.append(delta)
++                    archive.append(pop[i].copy())
++                    if len(archive) > archive_max:
++                        del archive[rng.randint(len(archive))]
++                    pop[i] = trials[i]
++                    fitness[i] = trial_f
++                    if trial_f < gbest_f:
++                        gbest_f = trial_f
++                        gbest = trials[i].copy()
++
++            if s_delta:
++                w = np.asarray(s_delta, dtype=float)
++                weights = w / (np.sum(w) + 1e-12)
++                Fm = float(np.sum(np.asarray(s_F) * weights))
++                mem_F[mem_pos] = min(1.0, max(0.05, Fm))
++                cr_ = np.asarray(s_CR, dtype=float)
++                denom = float(np.sum(weights * cr_)) + 1e-12
++                mem_CR[mem_pos] = min(1.0, max(0.0, float(np.sum(weights * cr_ ** 2) / denom)))
++                mem_pos = (mem_pos + 1) % H
++                stall = 0
++            else:
++                stall += 1
++            improved = 1.0 if gbest_f < prev_gbest_f else 0.0
++            rel_gain = 0.0
++            if prev_gbest_f > gbest_f + 1e-12:
++                rel_gain = float((prev_gbest_f - gbest_f) / (abs(prev_gbest_f) + abs(gbest_f) + 1e-12))
++            if self.controller is not None and train and hasattr(self.controller, 'store_reward'):
++                next_obs = {'iteration': iteration, 'evals': evals, 'gbest_f': gbest_f,
++                            'initial_gbest_f': initial_gbest_f, 'max_evals': self.max_evals,
++                            'pop_frac': float(pop.shape[0]) / max(1.0, float(pop_init)),
++                            'stall': stall, 'stall_limit': stall_limit}
++                try:
++                    self.controller.store_reward(rel_gain if rel_gain > 0 else improved,
++                                                 next_obs, bool(evals >= de_budget))
++                except Exception:
++                    self.controller.store_reward(improved, next_obs, bool(evals >= de_budget))
++
++            target = _lpsr_target(pop_init, pop_min, evals, de_budget)
++            if target < pop.shape[0]:
++                keep = np.argsort(fitness)[:target]
++                pop = pop[keep]
++                fitness = fitness[keep]
++
++            if (stall >= stall_limit and restart_count < max_restarts
++                    and evals < de_budget - pop_min):
++                restart_count += 1
++                scale = 0.5 if restart_count % 2 == 1 else 1.5
++                n_r = int(max(pop_min, min(max(pop_min, int(pop_init * scale)),
++                                           2 * pop_init, de_budget - evals)))
++                n_r = max(n_r, pop_min)
++                new_pop = rng.uniform(lb, ub, (n_r, dim))
++                new_pop[0] = gbest
++                new_fit = np.full(n_r, np.inf)
++                for i in range(n_r):
++                    if evals >= de_budget:
++                        break
++                    new_fit[i] = evaluate_problem(problem, new_pop[i])
++                    evals += 1
++                pop = new_pop
++                fitness = new_fit
++                archive = []
++                archive_max = max(n_r, pop_init)
++                mem_F = np.full(H, 0.5)
++                mem_CR = np.full(H, 0.5)
++                stall = 0
++                if restart_count >= 2:
++                    stall_limit = int(max(0.5 * stall_limit, 8))
++
++        remaining = self.max_evals - evals
++        if remaining > 0:
++            budget = int(min(remaining, polish_budget))
++            if budget > 0:
++                gbest, gbest_f, used = _direction_set_polish(problem, gbest, gbest_f, budget, rng, lb, ub)
++                evals += used
++
++        self.stats = {
++            'gbest': gbest.tolist(),
++            'gbest_f': float(gbest_f),
++            'evals': int(evals),
++            'iterations': int(iteration),
++            'initial_gbest_f': float(initial_gbest_f),
++            'initial_population_best': float(initial_fitness[best_idx]),
++            'initial_population_positions': initial_positions.tolist(),
++            'initial_population_fitness': initial_fitness.tolist(),
++            'restarts': int(restart_count),
++        }
++        return gbest.tolist(), self.stats
++
++

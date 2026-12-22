@@ -1,0 +1,195 @@
+diff --git a/findings.md b/findings.md
+index a13e92d..355e655 100644
+--- a/findings.md
++++ b/findings.md
+@@ -86,3 +86,21 @@ Append a short section per generation: what was tried, what worked, what failed,
+   showed that a single terminal polish trade-off (f10 down / f15 up, then restart
+   flips it) -- alternating stages gives both sides of the trade-off instead of
+   choosing one.
++
++
++## Gen_21 snapshot (this turn)
++- Recorded: full run reached 23 iterations; validate best goes initial 0.86316 ->
++  gen_1 0.96463 -> 0.9687 -> gen_10 0.97945 (BEST) -> flat 0.97945 for gen_11..21.
++  Train: gen_10 report.json = 0.9970625 (mean_gbest_f ~160.8); gen_21 = 0.9847375
++  (mean_gbest_f 16071). So gen_10 is the best measured source; current tree is weaker.
++- VERIFIED inheritance: current `metabbo/` is fixed-F/CR DE + L1 polish + L2 staged
++  polish, obs_dim=3, NO shade_core.py, DEOptimizer not a SHADE subclass. The gen_10
++  SHADE / L-SHADE core is ABSENT -- a scored mechanism is missing, so restoring it is
++  the top move this generation (not inventing).
++- Action: guide sec.3 rewritten with verified tree contents + new recipe R4 (full
++  SHADE core spec); task_agent.py now orders creating shade_core.py + re-parenting
++  DEOptimizer + co-applying R3b (obs5 + tolerant load).
++- Hypotheses (reasoning, not measured): (H4) restoring SHADE recovers gen_10 score;
++  (H5) gen_11..21 re-derived polish family instead of keeping SHADE (flat validate
++  + falling train mean fits, not isolated). Next lever after SHADE scores again: one
++  low-level tweak on top of SHADE, or one learning-layer change (M1/M2); one layer/run.
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+index 6574499..a5d811f 100644
+--- a/hada_ext_bbob_guide.md
++++ b/hada_ext_bbob_guide.md
+@@ -39,6 +39,8 @@ Validate (tracked) -- recorded:
+ | gen_1 (restart + coord polish + obs5) | 0.8367 | 1.0000 | 0.9798 | 0.9897 | 0.9828 | 0.9988 | 0.9646 |
+ | gen_2 (same family, re-derived) | 0.7737 | 1.0000 | 0.9883 | 0.9847 | 0.9904 | 0.9993 | 0.9561 |
+ | gen_3 | no patch produced (run crashed) | - | - | - | - | - | - |
++| **gen_10 (SHADE / L-SHADE core, obs5)** | (per-problem not logged) | - | - | - | - | - | **0.97945 (BEST)** |
++| gen_11..gen_20 | not scored on validate in this log (parent=gen_10, train ~0.98-0.99) | - | - | - | - | - | - |
+ 
+ Train (per-gen report.json) -- recorded:
+ | gen | f10 | f11 | f15 | f1/f2/f5/f8/f12 | mean |
+@@ -47,6 +49,8 @@ Train (per-gen report.json) -- recorded:
+ | gen_2 | 0.9806 | 0.9758 | 0.9476 | ~1.0 | ~0.985 |
+ | gen_4 (direction-set polish only) | 0.9754 | 0.9757 | 0.9609 | ~1.0 | 0.9890 |
+ | gen_5 (polish + stagnation restart + obs5) | 0.9890 | 0.9790 | 0.9170 | ~1.0 | 0.9856 |
++| **gen_10 (SHADE core + obs5 + tolerant load)** | **0.9997** | **0.9975** | **0.9794** | **~1.0 (f8 0.9999)** | **0.9970625 (BEST train)** |
++| gen_21 (fixed-F/CR DE + staged polish, obs3) | not logged per-problem | - | - | - | 0.9847375 (mean_gbest_f=16071 vs gen_10's 160.8) |
+ 
+ Reading (mix of recorded numbers and reasoning; treat the reasoning as HYPOTHESES):
+ - gen_1 raised the validate mean by +0.10 and the f16 jump was the whole story.
+@@ -67,13 +71,23 @@ Reading (mix of recorded numbers and reasoning; treat the reasoning as HYPOTHESE
+ => f16 is still the only large validate gap; f3/f4/f6/f7/f9 are saturated.
+ => The four problems worth any budget are f16 (validate) and f10/f11/f15 (train).
+ 
+-## 3. State of the source you inherit
+-`metabbo/` is frequently reset to the plain baseline: a single fixed F/CR DE,
+-`obs_dim=3`, binary reward, no restart, no polish. As of the gen_5 snapshot the
+-working tree DOES contain `_direction_set_polish` plus the reserved polish budget
+-(L1) and `_restart_population` plus the stall trigger (R1), while
+-`meta_learning.py` is still baseline `obs_dim=3`. Always view the two files first
+-and trust what you see, not this paragraph.
++## 3. State of the source you inherit (accurate as of the gen_21 snapshot)
++`metabbo/` is frequently reset to the plain baseline. **What gen_21/current tree
++actually contains** (verified by viewing the file this generation):
++- `ec_algorithm.py`: still a SINGLE FIXED F/CR DE (classic DE/rand/1 style, the
++  old `DEOptimizer` body, python DE/rand/1) PLUS `_direction_set_polish` (L1)
++  PLUS the **L2 stage-wise DE/polish alternation** (k=3 chunks) PLUS a terminal
++  polish safety net. It does **NOT** contain `_restart_population` or any
++  current-to-pbest mutation, no archive, no success-history F/CR memory.
++- `meta_learning.py`: baseline `obs_dim=3`, binary 0/1 reward, UNTOLERANT
++  `load()` (plain `load_state_dict`). No stall/pop signals in the observation.
++- There is NO `metabbo/shade_core.py` in the tree.
++
++**THE HIGHEST-VALUE MISSING MECHANISM IS THE SHADE CORE FROM gen_10.** The
++recorded best lineage is gen_10 (`validate 0.97945`, `train 0.9970625`) which
++replaced the low-level optimizer with a SHADE / L-SHADE core. That core is
++currently ABSENT. Restore/rebuild it (recipe R4 below) before inventing anything
++new -- that is what gen_10 proved works and what the tree is missing.
+ 
+ ### Restore recipe (only if missing; verify by viewing first)
+ R1 Stagnation restart: keep a `stall` counter (reset on gbest improvement),
+@@ -108,10 +122,64 @@ R3 Learning layer: observation `[progress, rel_improve, gbest_f_norm, stall_frac
+    must tolerate a width-mismatched checkpoint: build `own = net.state_dict()`,
+    copy only shape-matching entries, `load_state_dict(own)`, refresh target_net.
+ 
++R4 **SHADE / L-SHADE core -- the gen_10 mechanism, HIGHEST PRIORITY restore.**
++   gen_10 scored validate 0.97945 (best tracked) and train 0.9970625 (best train)
++   with this. It is a LOW-LEVEL replacement: put the optimizer in a NEW file
++   `metabbo/shade_core.py` (create it) and make `ec_algorithm.py` end with:
++
++     class DEOptimizer(ShadeOptimizer):
++         def __init__(self, dim, lower_bounds, upper_bounds, max_evals,
++                      params=None, controller=None, swarm_size=None):
++             super().__init__(dim, lower_bounds, upper_bounds, max_evals,
++                              params=params, controller=controller,
++                              pop_size=swarm_size)
++
++   Keep the old DE body if you like (rename to `_BaselineDEOptimizer`) but the
++   PUBLIC `DEOptimizer` MUST be the SHADE subclass. What `ShadeOptimizer` must
++   implement (verified from the gen_10 diff:
++   `outputs/.../gen_10/task_agent_patch_bbob_unconstrained.diff`):
++   (a) reflect-into-bounds repair `_reflect(x)` (mod 2*span, clip) -- NOT clip;
++   (b) current-to-pbest/1 mutation: `mutant = pop[i] + F_i*(pop[pb]-pop[i])
++       + F_i*(pop[r1]-x_r2)`, p in top ~11%, `x_r2` chosen half from the archive,
++       half from the population;
++   (c) success-history F/CR memory H=8: sample `F_i = clip(F_center + 0.1*cauchy,
++       0.05, 1.2)` (`F_i>1 -> 1`), `CR_i = clip(CR_center + 0.1*randn, 0, 1)`;
++       after a successful generation store (F_i,CR_i,df), update memory slots by
++       weighted Lehmer means (`mean_F = sum(w*F^2)/sum(w*F)`,
++       `mean_CR = sum(w*CR^2)/sum(w*CR)`), advance mem_pos mod H. The CONTROLLER
++       only sets the CENTRE (`F_center`,`CR_center`) of these distributions -- a
++       weak policy then cannot switch SHADE off;
++   (d) external archive of replaced parents, size ~pop_size, evicted randomly;
++   (e) linear population-size reduction (L-SHADE): pop_min = max(4, ceil(pop_init/8)),
++       target = round((pop_min-pop_init)*frac_done + pop_init), keep best `target`;
++   (f) stagnation restart: `stall_limit` ~ `max(8, int(30*dim/pop)+6)`, on trigger
++       keep best 25%, refill others with `gbest + sigma*span*randn`, sigma halves
++       each restart starting at 0.5;
++   (g) terminal accept-only polish: (1+1)-ES (1/5 step control) then coordinate
++       pattern search, never accepting an improving-only regression;
++   (h) reward `relative_gain(prev,cur) = (prev-cur)/(|prev|+|cur|)` in [-1,1];
++       `store_reward(reward, next_obs, is_done)` once per generation, `is_done`
++       true when evals>=search_limit;
++   (i) observation dict keys `pop_frac`, `stall`, `stall_limit` (see R3-widened
++       obs below) so the DQN can see population shrink and stagnation;
++   (j) stats MUST include gbest, gbest_f, evals, iterations, initial_gbest_f,
++       initial_population_best, initial_population_positions,
++       initial_population_fitness (plus optional `restarts`).
++   If you restore R4, ALSO widen the observation (R3b): obs_dim=5 with
++   `[progress, rel_improve, gbest_f_norm, stall_frac, pop_frac]` and the tolerant
++   `load()`, otherwise the obs5 DQN that gen_10 used is not reproduced.
++
+ ## 4. Ranked queue of mechanisms (pick ONE, say why)
+ 
+-Status markers: [PRESENT] = already in the gen_5 tree (do not re-add), [TRIED]
+-= measured, see section 2, [UNTRIED] = safe to pick now.
++Status markers, accurate for the CURRENT (gen_21) tree: [PRESENT] = already in the
++inherited source, DO NOT re-add; [TRIED] = measured, see section 2; [MISSING]
++= scored well in an earlier gen but is ABSENT now, so restoring it is the
++highest-value move; [UNTRIED] = never measured, safe to pick.
++
++TOP PICK THIS GENERATION: **R4 (SHADE core)** -- [MISSING] and it is the single
++mechanism with the best recorded validate score (gen_10 0.97945). Restore R4
++plus R3b (obs5 + tolerant load) in the SAME run (they were co-applied in gen_10).
++Do not invent a new mechanism while R4 is missing.
+ 
+ ### Low-level (ec_algorithm.py)
+ - [PRESENT/TRIED] L1 Direction-set / Powell-style local search
+diff --git a/task_agent.py b/task_agent.py
+index a650ae2..48022dd 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -69,21 +69,29 @@ useful work left is the balance of exploration vs endgame local search on narrow
+ rotated rugged basins.
+ 
+ Step 0 (do this first): view `/hada/metabbo/ec_algorithm.py` and
+-`/hada/metabbo/meta_learning.py` and check what is already present. The source is
+-often reset to the plain baseline; in the gen_5 snapshot the direction-set polish
+-(L1) and the stall restart (R1) are present while the learning layer is baseline.
+-If a high-value mechanism the guide marks [PRESENT] is missing, restore it with
+-the guide's recipe before designing anything else. Do NOT re-add a mechanism that
+-is already there -- re-applying L1/R1 is how the previous two generations wasted
+-runs.
+-
+-What to try this generation: read section 4 of the guide and pick the highest
+-item marked [UNTRIED] that you trust, state which one and which split problem it
+-targets. L2 (stage-wise DE/polish alternation instead of a single terminal polish)
+-is the current top pick; L3 (mixed mutation) and M1/M2 (learning layer) are the
+-alternatives. If you change the learning layer this run, leave the low-level
+-search untouched, and vice versa -- one layer per run so the effect is
+-attributable.
++`/hada/metabbo/meta_learning.py` and check what is actually present. The source is
++often reset, and the CURRENT tree has been verified to be the WEAKER lineage:
++a single fixed-F/CR DE with a stage-wise direction-set polish, obs_dim=3, no
++SHADE. The single mechanism with the BEST recorded validate score (gen_10,
++0.97945 -- better than anything else that scored) is the **SHADE / L-SHADE core**,
++and it is currently ABSENT (`metabbo/shade_core.py` does not exist, the public
++`DEOptimizer` is not a SHADE subclass). Restoring it is the highest-value change
++this generation.
++
++THIS GENERATION (do this unless the source already contains SHADE):
++- CREATE `metabbo/shade_core.py` with a `ShadeOptimizer` class exactly as recipe
++  R4 in `/hada/hada_ext_bbob_guide.md` specifies (current-to-pbest/1 + archive +
++  success-history F/CR memory + L-SHADE size reduction + stagnation restart +
++  terminal accept-only polish, controller sets only the F/CR centre).
++- Make the PUBLIC `DEOptimizer` in `ec_algorithm.py` subclass `ShadeOptimizer`
++  with the historical constructor signature, exactly as R4 shows.
++- ALSO apply R3b in `meta_learning.py`: obs_dim=5 with
++  `[progress, rel_improve, gbest_f_norm, stall_frac, pop_frac]` and a tolerant
++  `load()` that skips shape-mismatched keys. These were co-applied in gen_10;
++  reproduce both so the scored mechanism is whole.
++If you believe you have a strictly better idea, you may instead pick ONE item
++marked [UNTRIED] in section 4, but ONLY if the SHADE core is already present --
++one layer per run, stated in your final reply, is the rule for attribution.
+ {prev_context}
+ Rules:
+ 1. Read the source code first, and `/hada/hada_ext_bbob_guide.md`.

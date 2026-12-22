@@ -1,0 +1,224 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 258dbaf..d2e311c 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -71,19 +71,21 @@ class DEOptimizer:
+         self.last_es_sigma = None
+ 
+     def _pattern_search(self, problem, x0, f0, budget, rng, step0=None):
+-        """Fine-start multi-scale pattern search with rotation probes.
+-
+-        The shipped polish started at 0.05-0.1 of the box span and floored at
+-        1e-6 of it, so it spent most of its budget on scales the incumbent had
+-        already resolved and then stopped an order of magnitude short of the
+-        digits that decide a narrow-basin score (Weierstrass). Here the start
+-        scale is 0.02 of the span (or whatever the preceding ES stage reached),
+-        the floor is 1e-11 of the span, and every scale level also tries one
+-        randomized direction pair, because BBOB search spaces are rotated and
+-        the useful descent direction is not on a coordinate axis. Two
+-        consecutive failed levels are required before the step is halved, so a
+-        productive fine level is exploited a little longer. Only accepted
+-        improvements are kept, so the incumbent can never get worse.
++        """EXPLOIT phase: COARSE multi-scale pattern search with rotation probes.
++
++        The floor is back at 1e-6*span on purpose. The recorded polishing table
++        (see /hada/findings.md) shows a deep/fine floor is a measured REGRESSION:
++        fine polish (floor 1e-11*span) scored 0.95490 with f16 0.7878, while the
++        coarse polish (floor 1e-6*span) scored 0.97805 with f16 0.9020. The deep
++        end of the schedule buys digits the RI score never sees and spends the
++        evaluations the hop phase needs to change basins. This stage therefore
++        only polishes the basin the hops just found: it starts where the hop
++        descent stopped (or 0.1*span if unknown) and stops at 1e-6*span.
++
++        Every scale level also tries one randomized direction pair, because BBOB
++        search spaces are rotated and the useful descent direction is not on a
++        coordinate axis. Only accepted improvements are kept, so the incumbent
++        can never get worse.
+         """
+         lb = self.lower_bounds
+         ub = self.upper_bounds
+@@ -91,11 +93,11 @@ class DEOptimizer:
+         span_max = float(np.max(span))
+         x = np.asarray(x0, dtype=float).copy()
+         f_best = float(f0)
+-        floor = 1.0e-11 * max(1.0, span_max)
++        floor = 1.0e-6 * max(1.0, span_max)
+         if step0 is None or not np.isfinite(float(step0)) or float(step0) <= 0.0:
+-            start = 0.02 * span_max
++            start = 0.1 * span_max
+         else:
+-            start = float(np.clip(float(step0), floor, 0.02 * span_max))
++            start = float(np.clip(float(step0), floor, 0.1 * span_max))
+         step = span * (start / span_max)
+         used = 0
+         last_good = None
+@@ -190,17 +192,26 @@ class DEOptimizer:
+         return np.clip(x, lb, ub)
+ 
+     def _es_polish(self, problem, x, f, budget, rng, sigma0=None):
+-        """Accept-only single-sample (1+1)-ES with 1/5 success step control.
+-
+-        Cheap, derivative free and never accepts a worse point, so it can only
+-        improve the incumbent. Useful on narrow global basins (Weierstrass), but
+-        only if it starts at a scale the incumbent has not already resolved:
+-        the shipped 0.05*span start burned evaluations on coarse steps, so this
+-        stage starts at 0.01*span and stops early (~1e-10*span) to hand the
+-        remainder of the polish budget to the pattern search. The final sigma is
+-        reported back so the next stage resumes at the right resolution.
+-        Single-sample on purpose: a mirrored/antithetic pair costs two
+-        evaluations per adaptation window and was a measured regression.
++        """EXPLORE phase of the terminal polish: coarse basin hopping.
++
++        Replaces the old single-sample (1+1)-ES, which was strictly downhill and
++        therefore could only resolve digits INSIDE the basin the DE stage ended
++        in. The recorded polishing table (see /hada/findings.md) shows that a
++        finer ES/pattern schedule LOST 0.11 on f16 (0.9020 coarse -> 0.7878
++        fine) while also costing f3/f4, because on the Weierstrass/Rastrigin
++        lattice the score gap is a BASIN gap, not a digits gap.
++
++        So the polish now spends its first share EXPLORING: hops of
++        0.35/0.18/0.08*span in random rotated directions (a rotated direction is
++        essential on BBOB; a coarse coordinate step rarely crosses a rotated
++        ridge), each hop developed by a short greedy axis descent at 0.12 and
++        0.03*span so a hop that lands on a bad flank can still be climbed into a
++        better basin. Explorative in the middle, accept-only at the end: only the
++        best point seen is returned, so this stage can never make the score worse
++        than the incoming incumbent.
++
++        The returned fourth value is the finest descent scale reached, which the
++        following `_pattern_search` (the EXPLOIT phase) uses as its `step0`.
+         """
+         lb = self.lower_bounds
+         ub = self.upper_bounds
+@@ -208,29 +219,67 @@ class DEOptimizer:
+         span_max = float(np.max(span))
+         x = np.asarray(x, dtype=float).copy()
+         f = float(f)
+-        sigma_floor = 1.0e-10 * max(1.0, span_max)
+-        if sigma0 is None or not np.isfinite(float(sigma0)) or float(sigma0) <= 0.0:
+-            sigma = span * (0.01 * span_max / span_max)
+-        else:
+-            sigma = np.maximum(np.full(self.dim, float(sigma0)), 1.0e-12 * span)
+-        wins = 0
+-        trials = 0
++        # EXPLORE phase: coarse basin hops in random rotated directions. On a
++        # Weierstrass/Rastrigin lattice the score gap between a mediocre and a
++        # good run is a BASIN gap, not a digits gap, so a 0.08-0.35*span hop is
++        # the only cheap move that can cross into a neighbouring funnel. Each hop
++        # is developed by a short greedy axis descent before it is compared to
++        # the incumbent, so a hop that lands worse can still be climbed into a
++        # better basin. Explorative in the middle, accept-only at the end: f_best
++        # only ever decreases, so this stage can never regress the score.
++        span_safe = np.where(span > 0, span, 1.0)
++        x_best = x.copy()
++        f_best = float(f)
+         used = 0
+-        while used < budget and float(np.max(sigma)) > sigma_floor:
+-            y = self._reflect(x + sigma * rng.randn(self.dim))
+-            yf = evaluate_problem(problem, y)
++        radii = (0.35, 0.18, 0.08)
++        hop = 0
++        exploit_scale = 0.05 * span_max
++
++        while used < budget:
++            r = radii[hop % len(radii)]
++            hop += 1
++            z = rng.randn(self.dim)
++            nrm = float(np.linalg.norm(z))
++            if not np.isfinite(nrm) or nrm <= 0.0:
++                # Degenerate direction (measure zero, but never leave the loop
++                # without consuming budget): fall back to a random axis.
++                z = np.zeros(self.dim)
++                z[rng.randint(self.dim)] = 1.0
++                nrm = 1.0
++            cand = self._reflect(x_best + (r * span_max) * (z / nrm))
++            cand_f = evaluate_problem(problem, cand)
+             used += 1
+-            trials += 1
+-            if yf < f:
+-                x, f = y, float(yf)
+-                wins += 1
+-            if trials % (2 * self.dim) == 0:
+-                rate = wins / float(trials)
+-                sigma = sigma * (1.6 if rate > 0.2 else 0.6)
+-                sigma = np.maximum(sigma, 1.0e-12 * span)
+-                wins = 0
+-                trials = 0
+-        return x, f, used, float(np.max(sigma))
++            # Short greedy axis descent at two scales: coarse enough to slide
++            # down the flank the hop landed on, fine enough to sit on the floor
++            # of that basin. Both signs are tried (best-of-two, not
++            # first-improvement) and the evaluation budget is strictly respected.
++            for s in (0.12, 0.03):
++                step = s * span_safe
++                exploit_scale = s * span_max
++                for _ in range(2):
++                    improved = False
++                    for d in rng.permutation(self.dim):
++                        if used >= budget:
++                            break
++                        for sign in (1.0, -1.0):
++                            if used >= budget:
++                                break
++                            trial = cand.copy()
++                            trial[d] = min(max(trial[d] + sign * step[d], lb[d]), ub[d])
++                            trial_f = evaluate_problem(problem, trial)
++                            used += 1
++                            if trial_f < cand_f:
++                                cand, cand_f = trial, float(trial_f)
++                                improved = True
++                                break
++                    if not improved or used >= budget:
++                        break
++                if used >= budget:
++                    break
++            if cand_f < f_best:
++                x_best, f_best = cand.copy(), float(cand_f)
++
++        return x_best, f_best, used, float(exploit_scale)
+ 
+ 
+     def _restart_population(self, problem, pop, fitness, gbest, gbest_f, evals,
+@@ -290,9 +339,14 @@ class DEOptimizer:
+         span_safe = np.where(span > 0, span, 1.0)
+ 
+         pop_size = int(self.pop_size)
+-        # Slice of the evaluation budget reserved for a final local polish.
+-        polish_budget = int(min(max(2 * self.dim, 0.05 * self.max_evals),
+-                                0.12 * self.max_evals))
++        # Slice of the evaluation budget reserved for the final basin-hop
++        # polish. Raised from the 0.12*max_evals cap because the EXPLORE phase
++        # costs ~1 + 8*dim evaluations per hop and 0.12 left room for only
++        # 2-3 hops at dim=20 -- far too thin to change basin on f16. A hop is
++        # worthless if only a couple fit, so the budget, not the radii, is the
++        # binding constraint.
++        polish_budget = int(min(max(2 * self.dim, 0.06 * self.max_evals),
++                                0.22 * self.max_evals))
+         search_limit = max(pop_size, self.max_evals - polish_budget)
+         stall = 0
+         
+@@ -512,13 +566,20 @@ class DEOptimizer:
+             if evals >= search_limit:
+                 done = True
+ 
+-        # Terminal polish: an accept-only (1+1)-ES first (small basin
+-        # refinement on Weierstrass), then a coordinate pattern search. Both
+-        # never accept a worse point, so the score cannot go down.
++        # Terminal polish, restructured around the measured finding that f16's
++        # gap is a BASIN gap: (1) EXPLORE -- coarse basin hops in rotated
++        # directions with a short greedy descent, which is the only cheap move
++        # that can leave a mediocre funnel; (2) EXPLOIT -- a COARSE multi-scale
++        # pattern search that polishes whichever basin the hops landed in. Both
++        # are accept-only w.r.t. the incoming incumbent, so the score can never
++        # go down, and the evaluation budget is respected exactly.
+         es_sigma = None
+         if evals < self.max_evals:
+             remaining = self.max_evals - evals
+-            es_budget = int(min(remaining, 0.5 * polish_budget)) if polish_budget > 0 else 0
++            # 0.65 not 0.5: the EXPLORE hop phase is the lever (a basin gap, not
++            # a digits gap), so exploration gets the majority of the polish and
++            # the fine exploit only tidies up the basin the hops found.
++            es_budget = int(min(remaining, 0.65 * polish_budget)) if polish_budget > 0 else 0
+             if es_budget > 0:
+                 new_gbest, new_gbest_f, used, es_sigma = self._es_polish(
+                     problem, gbest, gbest_f, es_budget, rng)

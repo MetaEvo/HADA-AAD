@@ -1,0 +1,72 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 7e8b8e6..ee3d05f 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -188,6 +188,18 @@ class DEOptimizer:
+         # Stagnation window (in generations without a gbest improvement).
+         stall_limit = max(8, int(30 * self.dim / max(1, pop_size)) + 6)
+ 
++        # Success-history memory for the per-individual mutation parameters.
++        # The controller supplies only the *initial* centre; afterwards the
++        # settings that actually produced accepted trials drive the sampling.
++        # This is the SHADE/jDE idea: a single fixed (F, CR) pair is wrong on
++        # ill-conditioned/flat functions (they want large F + small CR) while
++        # multimodal ones want the opposite, so learn it from successes.
++        F_mem = float(np.clip(self.params.get('F', self.F), 0.05, 1.0))
++        CR_mem = float(np.clip(self.params.get('CR', self.CR), 0.0, 1.0))
++        pop_F = np.full(pop_size, F_mem, dtype=float)
++        pop_CR = np.full(pop_size, CR_mem, dtype=float)
++        succ_total = 0
++
+         # Main loop
+         iteration = 0
+         done = False
+@@ -215,9 +227,19 @@ class DEOptimizer:
+                     done = True
+                     break
+ 
+-                # jitter around the controller value (dithering)
+-                F_i = float(np.clip(F_base + 0.1 * rng.randn(), 0.05, 1.2))
+-                CR_i = float(np.clip(CR_base + 0.1 * rng.randn(), 0.0, 1.0))
++                # Per-individual F/CR from the success-history memory, with
++                # Cauchy (F) / normal (CR) sampling like SHADE. Until enough
++                # successes exist, memory stays near the controller's centre;
++                # as successes accumulate it moves to the values that actually
++                # worked on this function. F_base/CR_base act as a blend weight
++                # so the controller is still able to steer the search.
++                F_mem_i = float(pop_F[i % pop_size])
++                CR_mem_i = float(pop_CR[i % pop_size])
++                F_i_raw = F_mem_i + 0.1 * np.tan(np.pi * (rng.random() - 0.5))
++                if not np.isfinite(F_i_raw):
++                    F_i_raw = F_base
++                F_i = float(np.clip(0.5 * (F_i_raw + F_base), 0.05, 1.2))
++                CR_i = float(np.clip(CR_mem_i + 0.1 * rng.randn(), 0.0, 1.0))
+ 
+                 # select indices: current-to-best style base when CR is high
+                 candidates = [idx for idx in range(pop_size) if idx != i]
+@@ -255,11 +277,25 @@ class DEOptimizer:
+                 if trial_f < fitness[i]:
+                     pop[i] = trial
+                     fitness[i] = trial_f
++                    # Success-history update: the winning individual inherits
++                    # a memory slot biased toward this trial's own F/CR, so
++                    # good settings propagate through the population.
++                    slot = i % pop_size
++                    pop_F[slot] = 0.7 * pop_F[slot] + 0.3 * F_i
++                    pop_CR[slot] = 0.7 * pop_CR[slot] + 0.3 * CR_i
++                    succ_total += 1
+                     if trial_f < gbest_f:
+                         gbest_f = trial_f
+                         gbest = trial.copy()
+                         stall = 0
+ 
++            # Slowly decay the memory toward the controller's current centre.
++            # Keeps the learned distribution from drifting away permanently
++            # when the controller later asks for a different regime, while
++            # still letting successes dominate within a phase.
++            pop_F = 0.98 * pop_F + 0.02 * F_base
++            pop_CR = 0.98 * pop_CR + 0.02 * CR_base
++
+             stall += 1
+ 
+             # Shaped reward: relative progress towards the incumbent, so a

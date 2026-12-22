@@ -1,0 +1,127 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index ecc3f72..14a7e68 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -142,10 +142,15 @@ class DEOptimizer:
+             return np.clip(lb + np.clip(yv, 0.0, 1.0) * span_safe, lb, ub)
+ 
+         dirs = np.eye(n)
+-        step = 0.1
++        # N6: per-dimension step vector. A single scalar step is forced to
++        # retreat on EVERY axis as soon as one stiff axis fails, which is
++        # exactly the wrong behaviour on rotated / ill-conditioned basins
++        # (the recorded f4/f3 losses). Each direction now carries its own
++        # step, and only the dimensions whose probes both failed are halved.
++        steps = np.full(n, 0.1)
+         used = 0
+         min_step = 1e-8
+-        while used < budget and step > min_step:
++        while used < budget and float(np.max(steps)) > min_step:
+             y_begin = y.copy()
+             f_begin = fy
+             gains = []
+@@ -153,12 +158,20 @@ class DEOptimizer:
+                 if used >= budget:
+                     break
+                 u = dirs[k]
++                # Scale the direction so coordinate k moves by steps[k]; this
++                # keeps conjugate directions useful while retaining the
++                # per-dimension step magnitude.
++                denom = abs(float(u[k]))
++                if denom < 1e-12:
++                    denom = max(float(np.linalg.norm(u)), 1e-12)
++                scale = float(steps[k]) / denom
+                 gain = 0.0
+-                y_p = np.clip(y + step * u, 0.0, 1.0)
++                improved_k = False
++                y_p = np.clip(y + scale * u, 0.0, 1.0)
+                 f_p = evaluate_problem(problem, to_x(y_p))
+                 used += 1
+                 if used < budget:
+-                    y_m = np.clip(y - step * u, 0.0, 1.0)
++                    y_m = np.clip(y - scale * u, 0.0, 1.0)
+                     f_m = evaluate_problem(problem, to_x(y_m))
+                     used += 1
+                 else:
+@@ -168,15 +181,18 @@ class DEOptimizer:
+                 elif f_m < fy:
+                     sign, y_win, f_win = -1.0, y_m, f_m
+                 else:
++                    # both probes failed for this dimension -> shrink it alone
++                    steps[k] *= 0.5
+                     gains.append(0.0)
+                     continue
+                 if f_win < fy:
+                     gain += fy - f_win
+                     y, fy = y_win, f_win
++                    improved_k = True
+                     for _ in range(2):
+                         if used >= budget:
+                             break
+-                        y_next = np.clip(y + sign * step * u, 0.0, 1.0)
++                        y_next = np.clip(y + sign * scale * u, 0.0, 1.0)
+                         f_next = evaluate_problem(problem, to_x(y_next))
+                         used += 1
+                         if f_next < fy:
+@@ -184,6 +200,8 @@ class DEOptimizer:
+                             y, fy = y_next, f_next
+                         else:
+                             break
++                if not improved_k:
++                    steps[k] *= 0.5
+                 gains.append(gain)
+ 
+             delta = y - y_begin
+@@ -194,13 +212,13 @@ class DEOptimizer:
+                     worst = int(np.argmin(gains)) if len(gains) == n else 0
+                     dirs[worst] = new_dir
+                     if used < budget:
+-                        y_try = np.clip(y + step * new_dir, 0.0, 1.0)
++                        y_try = np.clip(y + steps[worst] * new_dir, 0.0, 1.0)
+                         f_try = evaluate_problem(problem, to_x(y_try))
+                         used += 1
+                         if f_try < fy:
+                             y, fy = y_try, f_try
+             if fy >= f_begin:
+-                step *= 0.5
++                steps *= 0.5
+         return to_x(y), fy, used
+ 
+     def optimize(self, problem, x0=None, train=True, seed=None) -> Tuple[list, Dict[str, Any]]:
+@@ -419,8 +437,15 @@ class DEOptimizer:
+             else:
+                 stall += 1
+ 
+-            # Compute reward: 1 if improved, 0 otherwise
+-            improved = 1.0 if gbest_f < prev_gbest_f else 0.0
++            # M1: continuous log-space reward instead of binary 1/0. Late in a
++            # run the binary reward is almost always 0, so the DQN cannot tell
++            # a 1e-6 gain from a 1e3 gain. log1p of the gbest improvement keeps
++            # the magnitude of progress visible to the controller.
++            delta_f = float(max(0.0, prev_gbest_f - gbest_f))
++            if np.isfinite(delta_f) and delta_f > 0.0:
++                improved = float(np.clip(np.log1p(delta_f), 1e-2, 10.0))
++            else:
++                improved = 0.0
+             
+             # Store transition in controller's replay buffer (only during training)
+             if self.controller is not None and train:
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index e43b734..380439d 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -213,9 +213,11 @@ class DiscreteDQNController(ParamController):
+     def store_reward(self, reward: float, next_observation: Dict[str, Any], done: bool):
+         """Store a complete transition (obs, action, reward, next_obs, done) in the replay buffer.
+         
+-        Binary reward function:
+-            R_t = 1 if f_t < f_{t-1} (improved)
+-            R_t = 0 otherwise
++        Reward function (M1, continuous log-space):
++            R_t = clip(log1p(max(0, f_{t-1} - f_t)), 1e-2, 10) on improvement
++            R_t = 0 on no improvement
++        The caller passes the meaning; this method simply accumulates it so a
++        DQN trained on it can distinguish tiny late-run gains from large ones.
+         """
+         # Always track the current sweep return (for both train and test)
+         self.current_sweep_reward += reward

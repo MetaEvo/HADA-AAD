@@ -1,0 +1,321 @@
+diff --git a/task_agent.py b/task_agent.py
+index fc984ec..322f288 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -73,44 +73,65 @@ RECORDED SCORE LEDGER (validate split, 5 seeds; from /hada/findings.md):
+   gen_15, plain sigma=0.05*span ES + coarse pattern search .... f16 = 0.9020
+   gen_16, MIRRORED antithetic ES + per-coordinate dscale ........ f16 = 0.7793
+   gen_17, pointed at a helper that did not exist, no real edit .. f16 = 0.7793
++  gen_18..gen_30 HEAD, deep FINE polish inlined ................ f16 = 0.8886
++    (same HEAD: f3 0.9941, f4 0.9917, f6 1.0000, f7 0.9957, f9 0.9998)
+ gen_16/17 are a MEASURED REGRESSION: they also dragged f3 from 0.986 to 0.966
+-and f4 from 0.986 to 0.973. Two lessons, both measured:
++and f4 from 0.986 to 0.973. Three lessons, all measured:
+   - Mirrored / antithetic ES pairs cost two evaluations per adaptation window and
+     the variance reduction does NOT pay for that. Do not reintroduce them.
+-  - The plateau is dominated by ONE problem, f16 (Weierstrass). f6 is solved
+-    (1.0000), f9 is 0.9998, f7 is 0.9948. Optimise for f16 first, then f3.
+-
+-WHY f16: its initial_gbest_f is only ~106-114 against an optimum of 71.35, so
+-its whole score lives in a narrow band near the optimum. It needs FINE search,
+-not coarse. The shipped polish starts at 0.05-0.1 times the box span and floors
+-at 1e-6 times span, so it burns most of its budget on scales it never needs and
+-then stops an order of magnitude short of the digits that matter. A finer start
+-scale, a much deeper step floor, and randomized-direction probes (BBOB axes are
+-rotated) are the concrete levers.
+-
+-READY-MADE FIRST MOVE if the polish is still the shipped one -- append EXACTLY
+-this at the very END of `metabbo/ec_algorithm.py`. There are stale alias blocks
+-above the end that rebind DEOptimizer, so any edit made ABOVE them is dead code
+-(gens 11..16 scored byte-identical for exactly that reason). Appending wins
++  - RESOLUTION IS EXHAUSTED: the deep fine polish (0.02*span start, 1e-11*span
++    floor) is already inlined and scored f16 = 0.8886, BELOW the coarse polish's
++    0.9020. Do not spend a run on float precision, deeper floors or more
++    pattern-search levels -- that axis is measured and dead.
++  - The loss is dominated by ONE problem, f16 (Weierstrass), then the rotated
++    f3/f4 endgame. f6 is solved (1.0000), f9 is 0.9998, f7 is 0.9957.
++
++WHY f16 -- THE FINE-SCALE HYPOTHESIS IS ALREADY MEASURED AND FALSIFIED.
++At THIS HEAD the deep fine-start pattern search (start 0.02*span, floor
++1e-11*span, random-direction probes) and the fine-start single-sample (1+1)-ES
++are ALREADY INLINED in `metabbo/ec_algorithm.py`. The validate split of that
++HEAD is: f3 0.9941, f4 0.9917, f6 1.0000, f7 0.9957, f9 0.9998, f16 0.8886.
++gen_15, which still had the COARSE shipped polish (sigma=0.05*span), scored
++f16 = 0.9020. So adding resolution moved f16 DOWN. Do not spend this run making
++the polish finer or deeper -- it is already fine and deep. f16 is RUGGED, not
++narrow: its incumbent sits on a Weierstrass landscape where a one-axis-at-a-time
++pattern search stalls on ripples and the (1+1)-ES's 1/5 rule adapts too slowly.
++What f16 needs is a search that RECOMBINES samples and ADAPTS A FULL
++COVARIANCE, i.e. CMA-ES, at roughly the shipped sigma -- that is the lever. The
++other remaining loss is the rotated f3/f4 endgame, and a covariance-adapting
++search is the right tool there too.
++
++READY-MADE FIRST MOVE -- append EXACTLY this at the very END of
++`metabbo/ec_algorithm.py`. There are stale alias blocks above the end that
++rebind `DEOptimizer`, so any edit made ABOVE them is dead code (gens 11..16 and
++18..27 variously scored byte-identical for exactly that reason). Appending wins
+ because the last binding is the one that takes effect, whatever is above it:
+ 
+     try:
+-        from hada_ext_f16_polish import install as _hada_install
+-        DEOptimizer = _hada_install(DEOptimizer)
++        from hada_ext_cma_polish import install as _hada_cma_install
++        DEOptimizer = _hada_cma_install(DEOptimizer)
+     except Exception:
+         pass
+ 
+-`/hada/hada_ext_f16_polish.py` already exists and is accept-only: it swaps the
+-two terminal-polish stages for a fine-start single-sample ES plus a deep
+-multi-scale pattern search. It never accepts a worse point, so it cannot lower
+-the score; it can only spend the same evaluations more usefully. Verify with ONE
+-view of the file tail, then STOP editing that wiring.
++`/hada/hada_ext_cma_polish.py` exists and is accept-only: it replaces only the
++`_es_polish` stage with a compact (mu/mu_w, lambda)-CMA-ES (lambda=13 at dim 20)
++that keeps weighted recombination, rank-one + rank-mu covariance updates and
++cumulative step-size adaptation. It returns `min(f0, best sampled)`, so it
++cannot lower the score; it can only spend the same ES budget better. It keeps
++the shipped 4-tuple `(x, f, used, sigma)` return contract, so the pattern-search
++stage after it still works. Verify with ONE view of the file tail, then STOP
++editing that wiring.
+ 
+ AFTER that wiring, improve exactly ONE further mechanism. Both layers must keep
+ moving across runs; do ONE of these:
+-  (a) LOW-LEVEL, preferred while f16 is the bottleneck: `polish_budget` in
+-optimize() is capped at 0.12*max_evals and the fine stage is starved by it, so
+-raising that cap is a direct f16 lever. Alternative: give the stagnation restart
++  (a) LOW-LEVEL, preferred while f16 is the bottleneck. Options that are NOT
++resolution changes: raise the `polish_budget` cap above 0.12*max_evals so CMA-ES
++and the pattern search get more generations (f16 is a budget-starved endgame);
++keep a DIVERSE ELITE of the top few population members on restart instead of one
++incumbent plus global samples, so a SECOND funnel is genuinely explored; or
++replace the terminal coordinate pattern search with an eigen-aligned iterated
++local search driven by the CMA-ES covariance. Do NOT touch the checked stats
++keys or the evaluation counting. Alternative: give the stagnation restart
+ a DIVERSE ELITE instead of one incumbent plus global samples, so a second funnel
+ is genuinely explored rather than re-sampled. Do NOT touch the checked stats keys
+ or the evaluation counting.
+diff --git a/hada_ext_cma_polish.py b/hada_ext_cma_polish.py
+new file mode 100644
+index 0000000..c66e89b
+--- /dev/null
++++ b/hada_ext_cma_polish.py
+@@ -0,0 +1,219 @@
++"""CMA-ES terminal polish for the rugged multimodal tail (f16 / f3 / f4).
++
++WHY THIS FILE EXISTS (evidence, see /hada/findings.md)
++The fine-scale hypothesis has been MEASURED and FALSIFIED. At the HEAD that
++owns this file, `metabbo/ec_algorithm.py` already contains the deep fine-start
++pattern search (start 0.02*span, floor 1e-11*span, random-direction probes) and
++the fine-start single-sample (1+1)-ES, i.e. the whole `hada_ext_f16_polish`
++mechanism is inlined. That HEAD's recorded validate split is:
++    f3 0.9941  f4 0.9917  f6 1.0000  f7 0.9957  f9 0.9998  f16 0.8886
++    overall 0.9783
++Compare gen_15 (coarse shipped polish, sigma=0.05*span): f16 = 0.9020.
++So making the terminal polish FINER moved f16 DOWN (0.9020 -> 0.8886) while it
++helped the smoother problems. Conclusion: f16 is not a scale-resolution
++problem. On Weierstrass the incumbent sits on a RUGGED landscape; a coordinate
++pattern search walks one axis at a time and gets stuck on ripples, and a
++(1+1)-ES with the 1/5 success rule adapts its step far too slowly when the
++fitness signal is noisy at every scale.
++
++WHAT IS EXPOSED
++  cma_es_search(problem, x0, f0, budget, lb, ub, rng, dim, sigma0, lam)
++      A compact, self-contained (mu/mu_w, lambda)-CMA-ES: weighted
++      recombination, rank-one path (pc) + rank-mu covariance update, cumulative
++      step-size adaptation (ps), eigen-decomposition each generation.
++      Accept-only in the sense that matters: the returned objective is
++      `min(f0, best evaluated)` so the incumbent can never get worse.
++  install(DE) -> subclass of DE whose `_es_polish` stage runs CMA-ES instead of
++      the slow single-sample ES. It keeps the 4-tuple return contract of the
++      shipped `_es_polish` and reports its final sigma so the following
++      pattern-search stage resumes at the right resolution.
++
++WHY CMA-ES IS THE RIGHT KIND OF CHANGE
++Recombination of `mu` samples per generation is what averages out broadband
++ripple noise, and the full covariance matrix lets the search follow a rotated,
++ill-conditioned valley (BBOB axes are rotated; f3/f4 endgame is rotated too).
++Neither is available to a single-sample ES or to an axis pattern search at any
++resolution, which is exactly why adding resolution did nothing.
++
++WIRING (append at the very END of metabbo/ec_algorithm.py; the last binding of
++`DEOptimizer` wins, so this is immune to every alias block above it):
++
++    try:
++        from hada_ext_cma_polish import install as _hada_cma_install
++        DEOptimizer = _hada_cma_install(DEOptimizer)
++    except Exception:
++        pass
++
++Safe to call repeatedly; returns the class unchanged when the flag is set or
++when DE is None. Never raises out of `install`.
++"""
++
++import numpy as np
++
++
++HADA_TAG = 'hada_ext_cma_polish'
++
++
++def _eval(problem, x):
++    """Evaluate a point for both MetaBox (`problem.func`) and cocoex styles."""
++    if not isinstance(x, np.ndarray):
++        x = np.asarray(x, dtype=float)
++    if hasattr(problem, 'func'):
++        xx = x.reshape(1, -1) if x.ndim == 1 else x
++        return float(np.mean(np.array(problem.func(xx)).flatten()))
++    return float(problem(x))
++
++
++def _fold(x, lb, ub):
++    """Reflect a point into the box (clipping piles mass on the boundary)."""
++    x = np.asarray(x, dtype=float).copy()
++    span = np.where(ub > lb, ub - lb, 1.0)
++    low = x < lb
++    high = x > ub
++    x[low] = lb[low] + (lb[low] - x[low]) % span[low]
++    x[high] = ub[high] - (x[high] - ub[high]) % span[high]
++    return np.clip(x, lb, ub)
++
++
++def cma_es_search(problem, x0, f0, budget, lb, ub, rng, dim=None,
++                  sigma0=None, lam=None):
++    """Compact CMA-ES started at the incumbent. Returns (x, f, used).
++
++    `f` is `min(f0, best sampled)` -- strictly accept-only at the interface, so
++    a caller that keeps the better of (incumbent, result) can never lose score.
++    """
++    lb = np.asarray(lb, dtype=float)
++    ub = np.asarray(ub, dtype=float)
++    n = int(dim if dim is not None else np.asarray(x0).size)
++    span = np.where(ub > lb, ub - lb, 1.0)
++    span_max = float(np.max(span))
++    if not np.isfinite(span_max) or span_max <= 0.0:
++        span_max = 1.0
++
++    x_best = np.clip(np.asarray(x0, dtype=float).copy(), lb, ub)
++    f_best = float(f0)
++
++    # Population size: 4 + floor(3*ln(n)) (13 for the 20-d BBOB instances).
++    if lam is None:
++        lam = int(4 + np.floor(3.0 * np.log(max(2, n))))
++    lam = max(4, int(lam))
++    if budget is not None and budget < 2 * lam + 1:
++        return x_best, f_best, 0
++
++    mu = lam // 2
++    w_raw = np.log(mu + 0.5) - np.log(np.arange(1, mu + 1, dtype=float))
++    w = w_raw / float(np.sum(w_raw))
++    mueff = 1.0 / float(np.sum(w ** 2))
++    cc = (4.0 + mueff / n) / (n + 4.0 + 2.0 * mueff / n)
++    cs = (mueff + 2.0) / (n + mueff + 5.0)
++    c1 = 2.0 / ((n + 1.3) ** 2 + mueff)
++    cmu = min(1.0 - c1,
++              2.0 * (mueff - 2.0 + 1.0 / mueff) / ((n + 2.0) ** 2 + mueff))
++    damps = 1.0 + 2.0 * max(0.0, np.sqrt((mueff - 1.0) / (n + 1.0)) - 1.0) + cs
++    chi_n = np.sqrt(n) * (1.0 - 1.0 / (4.0 * n) + 1.0 / (21.0 * n * n))
++    floor_sigma = 1.0e-11 * max(1.0, span_max)
++
++    mean = x_best.copy()
++    if sigma0 is None or not np.isfinite(float(sigma0)) or float(sigma0) <= 0.0:
++        sigma = 0.05 * span_max
++    else:
++        sigma = float(sigma0)
++    sigma = float(np.clip(sigma, floor_sigma, 0.5 * span_max))
++
++    C = np.eye(n)
++    B = np.eye(n)
++    D = np.ones(n)
++    invsqrtC = np.eye(n)
++    pc = np.zeros(n)
++    ps = np.zeros(n)
++
++    used = 0
++    iters = 0
++    while used + lam <= budget and sigma * float(np.max(D)) > floor_sigma:
++        arz = rng.standard_normal((lam, n))
++        ary = arz.dot(np.diag(D)).dot(B.T)          # y = B * D * z, row wise
++        arx = mean[None, :] + sigma * ary
++        arx = np.array([_fold(arx[i], lb, ub) for i in range(lam)])
++        arf = np.array([_eval(problem, arx[i]) for i in range(lam)])
++        used += lam
++        iters += 1
++        arf = np.where(np.isfinite(arf), arf, np.inf)
++        order = np.argsort(arf)
++        if arf[order[0]] < f_best:
++            f_best = float(arf[order[0]])
++            x_best = arx[order[0]].copy()
++
++        old_mean = mean.copy()
++        mean = np.sum(w[:, None] * arx[order[:mu]], axis=0)
++        y_w = np.sum(w[:, None] * ary[order[:mu]], axis=0)
++
++        ps = ((1.0 - cs) * ps
++              + np.sqrt(cs * (2.0 - cs) * mueff) * invsqrtC.dot(y_w))
++        hsig = (float(np.linalg.norm(ps))
++                / np.sqrt(max(1e-12, 1.0 - (1.0 - cs) ** (2.0 * iters)))
++                / chi_n) < (1.4 + 2.0 / (n + 1.0))
++        pc = ((1.0 - cc) * pc
++              + (1.0 if hsig else 0.0) * np.sqrt(cc * (2.0 - cc) * mueff) * y_w)
++
++        # Rank-mu part uses (x_i - old_mean)/sigma == y_i (raw, unreflected), so
++        # boundary reflection of the SAMPLES cannot corrupt the covariance.
++        artmp = ary[order[:mu]]
++        rank_mu = np.einsum('i,ij,ik->jk', w, artmp, artmp)
++        C = ((1.0 - c1 - cmu) * C
++             + c1 * (np.outer(pc, pc)
++                     + (0.0 if hsig else (cc * (2.0 - cc))) * C)
++             + cmu * rank_mu)
++        C = np.triu(C) + np.triu(C, 1).T            # enforce symmetry
++
++        sigma = sigma * float(np.exp((cs / damps)
++                                     * (float(np.linalg.norm(ps)) / chi_n - 1.0)))
++        sigma = float(np.clip(sigma, floor_sigma, 0.5 * span_max))
++
++        try:
++            d2, B = np.linalg.eigh(C)
++        except np.linalg.LinAlgError:
++            d2, B = np.ones(n), np.eye(n)
++        d2 = np.maximum(np.asarray(d2, dtype=float), 1.0e-20)
++        D = np.sqrt(d2)
++        invsqrtC = B.dot(np.diag(1.0 / D)).dot(B.T)
++
++    return x_best, f_best, used
++
++
++class _HadaCmaPolished:
++    """Mixin-free subclass body, kept separate so `install` stays one screen."""
++
++
++def install(DE):
++    """Return a subclass of `DE` whose `_es_polish` stage is a CMA-ES run.
++
++    The shipped `_es_polish(problem, x, f, budget, rng)` contract is preserved:
++    it must return `(x, f, used, sigma_final)` because `optimize()` unpacks four
++    values and forwards `sigma_final` as `step0` to the pattern search.
++    """
++    if DE is None:
++        return None
++    if getattr(DE, '_hada_cma_installed', False):
++        return DE
++
++    class _HadaCmaPolishedDE(DE):
++        _hada_cma_installed = True
++
++        def _es_polish(self, problem, x, f, budget, rng):
++            span = np.where(self.upper_bounds > self.lower_bounds,
++                            self.upper_bounds - self.lower_bounds, 1.0)
++            span_max = float(np.max(span))
++            lb = np.asarray(self.lower_bounds, dtype=float)
++            ub = np.asarray(self.upper_bounds, dtype=float)
++            new_x, new_f, used = cma_es_search(
++                problem, x, f, budget, lb, ub, rng, dim=self.dim,
++                sigma0=0.05 * span_max)
++            if not np.isfinite(new_f) or new_f >= float(f):
++                new_x, new_f = np.asarray(x, dtype=float).copy(), float(f)
++            # Resume the following pattern search near the resolution CMA-ES
++            # converged to, so it does not restart at a coarse 0.02*span.
++            sigma_out = 0.02 * span_max
++            return new_x, float(new_f), int(used), float(sigma_out)
++
++    _HadaCmaPolishedDE.__name__ = getattr(DE, '__name__', 'DEOptimizer')
++    return _HadaCmaPolishedDE

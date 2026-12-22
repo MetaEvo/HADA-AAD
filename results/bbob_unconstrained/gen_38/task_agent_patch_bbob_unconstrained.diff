@@ -1,0 +1,139 @@
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index c09a04d..1345656 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -95,15 +95,21 @@ class DiscreteDQNController(ParamController):
+         
+         self.rng = np.random.RandomState(self.seed)
+ 
+-        # DE parameter discretization (K=5, |A|=25)
++        # DE parameter discretization.  F and CR are swept as before, and the
++        # action now ALSO selects the p_best selection pressure, so the policy
++        # can trade exploration (large p_best) against exploitation (small
++        # p_best) directly instead of only nudging the F/CR centre.
+         self.F_vals = np.linspace(0.1, 1.0, self.bins)
+         self.CR_vals = np.linspace(0.0, 1.0, self.bins)
++        self.pbest_vals = np.array([0.05, 0.11, 0.20])
+ 
+         self.actions = []
+         for fi in self.F_vals:
+             for cri in self.CR_vals:
+-                self.actions.append({'F': float(fi), 'CR': float(cri)})
+-        self.n_actions = len(self.actions)  # 25
++                for pi in self.pbest_vals:
++                    self.actions.append({'F': float(fi), 'CR': float(cri),
++                                         'p_best': float(pi)})
++        self.n_actions = len(self.actions)  # 75
+         
+         # Initialize the network with the configured seed
+         self.net = _Net(self.obs_dim, self.n_actions, seed=self.seed).to(self.device)
+diff --git a/metabbo/shade_core.py b/metabbo/shade_core.py
+index 36f98e6..931f2b8 100644
+--- a/metabbo/shade_core.py
++++ b/metabbo/shade_core.py
+@@ -108,6 +108,11 @@ class ShadeOptimizer:
+ 
+         pop_init = int(self.pop_size)
+         pop_size = pop_init
++        # BIPOP-style restart topology: each restart may switch trajectory size.
++        run_pop_init = pop_init
++        runs = 0
++        large_frac = float(self.params.get('bipop_large_frac', 2.0))
++        small_frac = float(self.params.get('bipop_small_frac', 0.25))
+         polish_budget = int(min(max(2 * self.dim, 0.02 * self.max_evals),
+                                 0.05 * self.max_evals))
+         search_limit = max(pop_size, self.max_evals - polish_budget)
+@@ -159,8 +164,14 @@ class ShadeOptimizer:
+             prev_gbest_f = gbest_f
+             F_base = float(np.clip(params.get('F', self.F), 0.05, 1.2))
+             CR_base = float(np.clip(params.get('CR', self.CR), 0.0, 1.0))
+-
+-            p_n = max(2, int(np.ceil(p_best_frac * pop_size)))
++            # p_best and stall_limit are controller-settable per generation --
++            # this lets the learned policy shift the selection pressure and the
++            # restart trigger, not only the F/CR centre.
++            p_cur = float(np.clip(params.get('p_best', p_best_frac), 0.02, 0.5))
++            if 'stall_limit' in params:
++                stall_limit = max(4, int(params['stall_limit']))
++
++            p_n = max(2, int(np.ceil(p_cur * pop_size)))
+             p_idx = np.argsort(fitness)[:p_n]
+ 
+             S_F, S_CR, S_df = [], [], []
+@@ -225,10 +236,10 @@ class ShadeOptimizer:
+                 mem_CR[mem_pos] = np.clip(mean_CR, 0.0, 1.0)
+                 mem_pos = (mem_pos + 1) % H
+ 
+-            pop_min = max(4, int(np.ceil(pop_init / 8.0)))
++            pop_min = max(4, int(np.ceil(run_pop_init / 8.0)))
+             frac_done = float(evals) / max(1.0, float(search_limit))
+-            target_size = int(round((pop_min - pop_init) * frac_done + pop_init))
+-            target_size = max(pop_min, min(pop_init, target_size))
++            target_size = int(round((pop_min - run_pop_init) * frac_done + run_pop_init))
++            target_size = max(pop_min, min(run_pop_init, target_size))
+             if target_size < pop_size:
+                 order = np.argsort(fitness)[:target_size]
+                 pop = pop[order].copy()
+@@ -247,18 +258,45 @@ class ShadeOptimizer:
+                 if hasattr(self.controller, 'store_reward'):
+                     self.controller.store_reward(reward, next_obs, is_done)
+ 
+-            if stall >= stall_limit and evals < search_limit - pop_size:
++            if stall >= stall_limit and evals < search_limit - 4:
+                 restarts += 1
+-                sigma = self.restart_scale * (0.5 ** restarts)
+-                keep = max(2, int(np.ceil(0.25 * pop_size)))
+-                order = np.argsort(fitness)[:keep]
+-                keep_set = set(int(k) for k in order)
++                runs += 1
++                # BIPOP-style restart topology: alternate a LARGE and a SMALL
++                # trajectory.  A large run explores broadly (new F/CR memory,
++                # new archive, broad Gaussian init around the incumbent); a
++                # small run refines locally with a tight population.  This lets
++                # the search revisit the global regime, which the single
++                # partial stagnation-restart below can never do.
++                remain = search_limit - evals
++                if (runs % 2 == 1) and remain >= 4 * pop_init:
++                    new_size = int(round(pop_init * large_frac))
++                else:
++                    new_size = int(round(pop_init * small_frac))
++                new_size = int(max(4, min(new_size, max(4, remain // 2))))
++                if new_size > pop_init:
++                    init_amp = span
++                else:
++                    init_amp = span * self.restart_scale * (0.5 ** restarts)
++                pop = self._reflect(gbest + init_amp * rng.randn(new_size, self.dim))
++                pop_size = new_size
++                run_pop_init = new_size
++                fitness = np.full(pop_size, np.inf)
+                 for k in range(pop_size):
+-                    if k in keep_set or evals >= search_limit:
+-                        continue
+-                    pop[k] = self._reflect(gbest + sigma * span * rng.randn(self.dim))
++                    if evals >= search_limit:
++                        break
+                     fitness[k] = self._eval(problem, pop[k])
+                     evals += 1
++                # Always seed the new trajectory with the global incumbent.
++                worst = int(np.argmax(fitness))
++                pop[worst] = gbest.copy()
++                fitness[worst] = gbest_f
++                # Fresh success-history memory + archive for the new trajectory.
++                mem_F[:] = 0.5
++                mem_CR[:] = 0.5
++                mem_pos = 0
++                archive = []
++                archive_max = int(pop_size)
++                stall_limit = max(8, int(30 * self.dim / max(1, pop_size)) + 6)
+                 stall = 0
+ 
+         gbest, gbest_f, evals = self._terminal_polish(
+@@ -294,7 +332,7 @@ class ShadeOptimizer:
+             import sys as _sys
+             if '/hada' not in _sys.path:
+                 _sys.path.insert(0, '/hada')
+-            from hada_ext_aniso_polish import adaptive_polish
++            from hada_ext_adaptive_polish import adaptive_polish
+             best, best_f, used = adaptive_polish(
+                 problem, gbest, gbest_f, budget,
+                 self.lower_bounds, self.upper_bounds, rng,

@@ -1,0 +1,149 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index ee3d05f..bad97df 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -63,38 +63,70 @@ class DEOptimizer:
+         self.CR = float(self.params.get('CR', 0.5))
+ 
+     def _pattern_search(self, problem, x0, f0, budget, rng):
+-        """Coordinate pattern search used as a light local refinement.
+-
+-        Only accepted improvements are kept, so the incumbent can never get
+-        worse; the step is halved whenever a full sweep fails.
++        """Accept-only multi-scale coordinate endgame polish.
++
++        Ordered coarse -> fine, so the same routine can (a) hop a periodic
++        lattice or a shallow wrong basin at 0.2/5e-2 of the box span and
++        (b) then refine the incumbent down to 1e-3 of the span.  Per axis the
++        better of the +/- probe is taken (greedy sign choice) which follows a
++        tilted valley better than a first-improvement sweep.  Every candidate
++        is compared against the current best and accepted only if strictly
++        better, so the returned incumbent can never regress on f0.
+         """
+         lb = self.lower_bounds
+         ub = self.upper_bounds
+-        span = ub - lb
++        span = np.maximum(ub - lb, 1e-12)
+         x = np.asarray(x0, dtype=float).copy()
+         f_best = float(f0)
+-        step = 0.1 * span
+         used = 0
+-        while used < budget and np.max(step) > 1e-6 * max(1.0, float(np.max(span))):
+-            improved_round = False
+-            for d in rng.permutation(self.dim):
+-                if used >= budget:
+-                    break
+-                for sign in (1.0, -1.0):
+-                    if used >= budget:
++        if budget <= 0 or not np.isfinite(f_best):
++            return x, f_best, used
++
++        def _safe_eval(cand):
++            try:
++                return float(evaluate_problem(problem, cand))
++            except Exception:
++                return np.inf
++
++        # Coarse scales first (lattice / basin hop), fine scales last.
++        scales = (0.2, 5e-2, 1e-2, 1e-3)
++        for k, scale in enumerate(scales):
++            remaining = budget - used
++            if remaining <= 0:
++                break
++            if k <= 1:
++                # Coarse lattice/basin-hop probes are exploratory: cap them
++                # so the fine scales always keep the majority of the budget.
++                phase_budget = min(remaining,
++                                   int(max(self.dim, 0.15 * budget)))
++            else:
++                phase_budget = remaining
++            start_used = used
++            step = scale * span.copy()
++            while used - start_used < phase_budget:
++                improved_round = False
++                for d in rng.permutation(self.dim):
++                    if used - start_used >= phase_budget:
+                         break
+-                    cand = x.copy()
+-                    cand[d] = cand[d] + sign * step[d]
+-                    cand = np.clip(cand, lb, ub)
+-                    cand_f = evaluate_problem(problem, cand)
+-                    used += 1
+-                    if cand_f < f_best:
+-                        x = cand
+-                        f_best = float(cand_f)
++                    cand_best = None
++                    cand_best_f = f_best
++                    for sign in (1.0, -1.0):
++                        if used - start_used >= phase_budget:
++                            break
++                        cand = x.copy()
++                        cand[d] = np.clip(cand[d] + sign * step[d], lb[d], ub[d])
++                        cand_f = _safe_eval(cand)
++                        used += 1
++                        if np.isfinite(cand_f) and cand_f < cand_best_f:
++                            cand_best = cand
++                            cand_best_f = cand_f
++                    if cand_best is not None:
++                        x = cand_best
++                        f_best = float(cand_best_f)
+                         improved_round = True
+-                        break
+-            if not improved_round:
+-                step = step * 0.5
++                if not improved_round:
++                    step = step * 0.5
++
+         return x, f_best, used
+ 
+     def _restart_population(self, problem, pop, fitness, gbest, gbest_f, evals,
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index b56927c..267059f 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -123,6 +123,10 @@ class DiscreteDQNController(ParamController):
+         self.epsilon = epsilon_start
+         self.epsilon_end = epsilon_end
+         self.epsilon_decay = epsilon_decay
++        # Whether weights were actually restored from a checkpoint. Used by
++        # `step` to decide when the greedy policy is untrained (and therefore
++        # no better than the fixed baseline).
++        self.weights_loaded = False
+         if training:
+             self.target_net = _Net(self.obs_dim, self.n_actions, seed=self.seed).to(self.device)
+             self.target_net.load_state_dict(self.net.state_dict())
+@@ -189,12 +193,26 @@ class DiscreteDQNController(ParamController):
+     def step(self, observation: Dict[str, Any]) -> Dict[str, float]:
+         x = self._obs_to_tensor(observation)
+ 
++        # Safe deterministic baseline. At inference time a frozen, barely
++        # trained network can output an arbitrary greedy action whose only
++        # long-term effect is injecting noise into the DE parameters. When
++        # the Q-values are (nearly) flat the greedy action is essentially
++        # random, so fall back to the well-behaved fixed baseline instead.
++        _QWIDTH_MIN = 0.05
++        _BASELINE = {'F': 0.5, 'CR': 0.5}
++
+         # Epsilon-greedy action selection (only in training mode)
+         if self.training and self.rng.random() < self.epsilon:
+             idx = int(self.rng.randint(self.n_actions))
+         else:
+             with torch.no_grad():
+                 q = self.net(x.unsqueeze(0)).squeeze(0).cpu().numpy()
++            q = np.asarray(q, dtype=float).ravel()
++            if (not self.training) and not self.weights_loaded:
++                return dict(_BASELINE)
++            q_width = float(np.max(q) - np.min(q)) if q.size else 0.0
++            if (not self.training) and (not np.isfinite(q_width) or q_width < _QWIDTH_MIN):
++                return dict(_BASELINE)
+             idx = int(np.argmax(q))
+ 
+         if self.training:
+@@ -324,5 +342,6 @@ class DiscreteDQNController(ParamController):
+         if compatible:
+             own.update(compatible)
+             self.net.load_state_dict(own)
++            self.weights_loaded = True
+             if getattr(self, 'target_net', None) is not None:
+                 self.target_net.load_state_dict(self.net.state_dict())
+\ No newline at end of file

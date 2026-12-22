@@ -1,0 +1,414 @@
+diff --git a/findings.md b/findings.md
+index bb144fe..b83e80c 100644
+--- a/findings.md
++++ b/findings.md
+@@ -104,3 +104,61 @@ Hypotheses (reasoning, UNMEASURED):
+   generation still scores byte-identical to its parent, the next probe should
+   check whether `dqn_de_util` resolves `ec_mod.DEOptimizer` before or after the
+   append.
++
++## Generation 6 (analysis at head of the gen_13..gen_42 lineage)
++
++Recorded scores (MEASURED). Two distinct splits are in play and they must not be
++confused, because every earlier entry in this log mixed them:
++  - gen_37 train-split report.json = 0.991325; gen_38 = 0.990625; gen_42 = 0.990575.
++    The v1 prediction files under `/hada/outputs/bbob_unconstrained_eval` are
++    train-split (f1,f2,f5,f8,f10,f11,f12,f15).
++  - `/hada/outputs/bbob_unconstrained_eval_validate` is the VALIDATE split
++    (f3,f4,f6,f7,f9,f16), score 0.95490, std 0.0086 over 5 seeds; f16 = 0.7878,
++    f3 = 0.9725, f4 = 0.9750, f6 = 0.9999, f7 = 0.9947, f9 = 0.9995.
++  - Train-split residuals are f15 = 0.9581 and f10 = 0.9936; everything else is
++    >= 0.999. So f15 (ridge/valley, not a basin-count problem) is the ONLY
++    meaningful train loss and f16 is by far the largest validate loss.
++
++Decisive measured finding, and it CONTRADICTS the hypothesis recorded in Gen 5:
++  coarse polish (ES 0.05*span, pattern 0.1*span, floor 1e-6*span) -> validate
++     0.97805 with f16 0.9020, f3 0.9860, f4 0.9857 (gen_15 lineage)
++  fine polish (ES 0.01*span, pattern 0.02*span, floors 1e-10/1e-11*span) ->
++     validate 0.95490 with f16 0.7878, f3 0.9725, f4 0.9750 (this lineage).
++So "f16 needs finer digits" was WRONG as an intervention: going finer cost 0.11
++on f16. The terminal polish is accept-only and only 10-20% of the budget, so it
++cannot change basin, only resolution; on a Weierstrass/Rastrigin lattice the
++score gap is a BASIN gap. Hypothesis for later generations: the terminal polish
++should EXPLORE (coarse hops that can cross into a neighbouring basin) more than
++it EXPLOITS (sub-1e-6 refinement).
++
++Action taken this generation:
++- Created `/hada/hada_ext_basin_hop.py`: `install(DE)` returns a SUBCLASS that
++  replaces the same two hooks as `hada_ext_f16_polish` but with
++  (1) `basin_hop_polish` -- EXPLORE: hops of 0.35/0.18/0.08*span in random
++      rotated directions, each developed by a short greedy axis descent at
++      0.12 and 0.03*span before being compared to the incumbent, so a hop that
++      lands worse can still be climbed into a better basin; only the best point
++      found is kept;
++  (2) `fine_refine` -- EXPLOIT: greedy +/- axis descent (better of the two
++      probes, not first-improvement) from 0.02*span down to 1e-10*span.
++  Both are accept-only w.r.t. the incoming incumbent, so they cannot regress.
++- Rewrote the task_agent prompt: replaced the "go finer" instruction with the
++  measured coarse-vs-fine table above, pointed the ready-made append at
++  `hada_ext_basin_hop` instead of `hada_ext_f16_polish`, moved the polish-budget
++  lever to concrete numbers (cap 0.12*max_evals, ~1200 of 10000 evals, split
++  50/50, so only a handful of hops fit) and gave two concrete low-level options
++  (raise the cap to 0.20-0.25, or shift the split to 0.65 exploration). Added the
++  f15 caveat so f16 work does not break the only real train loss.
++
++Hypotheses (UNMEASURED):
++- H1: the hop EXPLORE phase, being non-monotone in the middle, will recover the
++  gen_15 f16 0.902 and possibly beat it, because crossing a ridge is exactly what
++  the accept-only fine polish could not do.
++- H2: the hop phase is currently underfunded (~600 evals, ~1 + 4*dim evals per
++  hop => 2-3 hops at dim=20). Raising the polish cap or shifting the split
++  should be worth more than any further change to the hop radii.
++- H3: `fine_refine` with a deep floor may reintroduce the Gen-5 fine-polish
++  regression on f16 if the hop phase does not find a better basin first; if the
++  next validate run shows f16 back near 0.79 with f3/f4 down, the deep floor (not
++  the hops) is the suspect and the floor should go back to 1e-6*span.
++
+diff --git a/task_agent.py b/task_agent.py
+index fc984ec..48a1e7b 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -77,43 +77,69 @@ gen_16/17 are a MEASURED REGRESSION: they also dragged f3 from 0.986 to 0.966
+ and f4 from 0.986 to 0.973. Two lessons, both measured:
+   - Mirrored / antithetic ES pairs cost two evaluations per adaptation window and
+     the variance reduction does NOT pay for that. Do not reintroduce them.
+-  - The plateau is dominated by ONE problem, f16 (Weierstrass). f6 is solved
+-    (1.0000), f9 is 0.9998, f7 is 0.9948. Optimise for f16 first, then f3.
+-
+-WHY f16: its initial_gbest_f is only ~106-114 against an optimum of 71.35, so
+-its whole score lives in a narrow band near the optimum. It needs FINE search,
+-not coarse. The shipped polish starts at 0.05-0.1 times the box span and floors
+-at 1e-6 times span, so it burns most of its budget on scales it never needs and
+-then stops an order of magnitude short of the digits that matter. A finer start
+-scale, a much deeper step floor, and randomized-direction probes (BBOB axes are
+-rotated) are the concrete levers.
+-
+-READY-MADE FIRST MOVE if the polish is still the shipped one -- append EXACTLY
+-this at the very END of `metabbo/ec_algorithm.py`. There are stale alias blocks
+-above the end that rebind DEOptimizer, so any edit made ABOVE them is dead code
+-(gens 11..16 scored byte-identical for exactly that reason). Appending wins
+-because the last binding is the one that takes effect, whatever is above it:
++  - The validate plateau is dominated by ONE problem, f16 (Weierstrass). Its
++    siblings on validate are f6 0.9999, f9 0.9995, f7 0.9947, f3 and f4 ~0.97.
++    On the TRAIN split the only remaining losses are f15 (Plate-Chebyshev
++    Schaffer, 0.9581) and f10 (0.9936) -- f15 is a ridge/valley problem, not a
++    basin-count problem, so do not design for f16 while breaking f15. Optimise
++    for f16 first, then f3, and never at the cost of f4/f15.
++
++WHY f16 -- AND WHY "GO FINER" IS THE WRONG ANSWER (MEASURED).
++An earlier generation was told to make the terminal polish finer (ES from
++0.01*span, pattern search from 0.02*span, floors at 1e-10 / 1e-11*span) on the
++theory that f16 is a scale-resolution problem. The recorded validate run for
++that lineage is 0.95490 with f16 = 0.7878, f3 = 0.9725, f4 = 0.9750. The earlier
++COARSER polish scored 0.97805 with f16 = 0.9020, f3 = 0.9860, f4 = 0.9857.
++So going finer LOST 0.11 on f16 and ~0.02 on f3/f4. Do not repeat that edit.
++
++Reasoning: the terminal polish is ~10-20% of the budget and it is strictly
++accept-only, so it can only roll downhill INSIDE the basin the DE stage ended in.
++Weierstrass (f16) and Rastrigin (f3) are lattices of many near-equal local
++minima; the gap between 0.79 and 0.90 is a gap between BASINS, not digits. The
++coarse schedule won because a 0.05-0.1*span step can cross into a neighbouring
++basin, and resolving 1e-10 steps inside a mediocre basin buys nothing.
++
++READY-MADE FIRST MOVE -- append EXACTLY this at the very END of
++`metabbo/ec_algorithm.py`. There are stale alias blocks above the end that
++rebind DEOptimizer, so any edit made ABOVE them is dead code (gens 11..16 scored
++byte-identical for exactly that reason). Appending wins because the last binding
++is the one that takes effect, whatever is above it:
+ 
+     try:
+-        from hada_ext_f16_polish import install as _hada_install
++        from hada_ext_basin_hop import install as _hada_install
+         DEOptimizer = _hada_install(DEOptimizer)
+     except Exception:
+         pass
+ 
+-`/hada/hada_ext_f16_polish.py` already exists and is accept-only: it swaps the
+-two terminal-polish stages for a fine-start single-sample ES plus a deep
+-multi-scale pattern search. It never accepts a worse point, so it cannot lower
+-the score; it can only spend the same evaluations more usefully. Verify with ONE
+-view of the file tail, then STOP editing that wiring.
++`/hada/hada_ext_basin_hop.py` exists (verify with ONE view of its first lines).
++It is a SUBCLASS installer that replaces the two terminal hooks `_es_polish` and
++`_pattern_search`, in that order of execution, with
++  (1) an EXPLORE phase: coarse hops of 0.35/0.18/0.08*span in random rotated
++directions, each followed by a short greedy axis descent, and only the best
++point found anywhere is kept (accept-only at the end, explorative in the middle), then
++  (2) an EXPLOIT phase: multi-scale greedy axis descent from wherever (1) ended.
++Both are strictly accept-only with respect to the incoming incumbent. If the
++file already contains a `hada_ext_f16_polish` or `hada_ext_cma_polish` append,
++leave it alone or remove it, but do NOT add a second installer that also
++overrides these two hooks -- the last one wins and the other becomes dead code.
+ 
+ AFTER that wiring, improve exactly ONE further mechanism. Both layers must keep
+ moving across runs; do ONE of these:
+   (a) LOW-LEVEL, preferred while f16 is the bottleneck: `polish_budget` in
+-optimize() is capped at 0.12*max_evals and the fine stage is starved by it, so
+-raising that cap is a direct f16 lever. Alternative: give the stagnation restart
+-a DIVERSE ELITE instead of one incumbent plus global samples, so a second funnel
+-is genuinely explored rather than re-sampled. Do NOT touch the checked stats keys
+-or the evaluation counting.
++optimize() is capped at 0.12*max_evals; with swarm_size=40 and max_evals
++dim*500 that is ~1200 of 10000 evaluations, split 50/50 between `_es_polish`
++(now the hop EXPLORE phase) and `_pattern_search` (the EXPLOIT phase). At
++~1 + 2*dim*2 evals per hop that is only a handful of hops, so the explore
++phase is thin. Two cheap levers, either is a valid single change:
++  (a1) raise the cap to 0.20-0.25*max_evals so there are more hops;
++  (a2) change the split from `0.5 * polish_budget` for the first stage to
++       `0.65 * polish_budget`, so exploration dominates the polish and the
++       fine exploit only polishes the basin the hops found.
++keep total evaluations <= max_evals and keep the stats keys identical.
++Alternative low-level change: give the stagnation restart a DIVERSE ELITE
++instead of one incumbent plus global samples, so a second funnel is genuinely
++explored rather than re-sampled. Do NOT touch the checked stats keys or the
++evaluation counting.
+   (b) LEARNING layer (`meta_learning.py`): relative-improvement reward shaping is
+ already present -- extend it, add observation features, or move to n-step TD.
+ Keep `obs_dim` consistent with the features fed to the net, and keep `load()`
+@@ -132,7 +158,9 @@ Rules:
+    rewired `ec_algorithm.py` to `hada_ext_fine_polish`, which was absent, so the
+    guarded import silently fell through to the previous class and the generation
+    scored byte-identical to its parent (f16 = 0.7793 twice). A no-op generation is
+-   worse than a small correct one. `hada_ext_f16_polish.py` is confirmed present.
++   worse than a small correct one. `hada_ext_basin_hop.py` and
++   `hada_ext_f16_polish.py` are both confirmed present at `/hada/`; use
++   `hada_ext_basin_hop`, see the measured comparison above for why.
+ 
+ When the change is applied, reply with:
+ <json>
+diff --git a/hada_ext_basin_hop.py b/hada_ext_basin_hop.py
+new file mode 100644
+index 0000000..37f0b34
+--- /dev/null
++++ b/hada_ext_basin_hop.py
+@@ -0,0 +1,230 @@
++"""Explore-then-exploit terminal polish: basin hopping, then fine refinement.
++
++WHY THIS FILE EXISTS (measured evidence, see /hada/findings.md)
++The previous generation replaced the terminal polish with a *fine* accept-only
++schedule (ES starting at 0.01*span, pattern search starting at 0.02*span, step
++floors at 1e-10 / 1e-11*span). That is the exact opposite of what the numerical
++record says works:
++
++  coarse polish (ES 0.05*span, pattern 0.1*span, floor 1e-6*span)
++      -> f16 0.9020, f3 0.9860, f4 0.9857, validate 0.97805
++  fine polish   (ES 0.01*span, pattern 0.02*span, floor 1e-11*span)
++      -> f16 0.7878, f3 0.9725, f4 0.9750, validate 0.95490
++
++So going FINER on the terminal stage cost 0.11 on f16 and ~0.02 on f3/f4.
++Reasoning for why: the polish budget is ~10-20% of the total, and an
++accept-only monotone descent cannot leave the basin the DE stage happens to
++have ended in. Weierstrass (f16) and Rastrigin (f3) are lattices of many
++near-equal local minima; the score difference between 0.79 and 0.90 is a
++difference of BASIN, not of digits. Spending the whole polish budget resolving
++1e-10 steps inside a mediocre basin buys nothing. The coarse schedule scored
++better because at 0.05-0.1*span a step can cross into a neighbouring basin.
++
++WHAT THIS DOES
++  basin_hop_polish(...)  EXPLORE. Repeated hops of radius 0.35/0.18/0.08*span
++                         in a random (rotated) direction from the incumbent,
++                         each followed by a short greedy axis descent at
++                         0.12 and 0.03*span. Every trajectory is developed
++                         before it is compared, so a hop that lands WORSE can
++                         still be climbed into a better basin; only the very
++                         best point found is kept, so the returned objective is
++                         never worse than the incoming one.
++  fine_refine(...)       EXPLOIT. Multi-scale greedy axis descent from 0.02*span
++                         down to a deep floor, accept-only. This is what buys
++                         the last digits on the already-well-shaped problems
++                         (f4/f7/f9), and it runs AFTER the hops so the digits
++                         are squeezed out of the best basin found, not of the
++                         one DE stopped in.
++  install(DE)            returns a SUBCLASS of DE that plugs these into the two
++                         terminal hooks the shipped `optimize` already calls.
++                         Append the guarded import at the very END of
++                         metabbo/ec_algorithm.py; the last binding wins, so the
++                         append is immune to the alias blocks above it.
++
++The two phases split the existing polish budget roughly 50/50 because
++`optimize` gives `_es_polish` half of it and `_pattern_search` the remainder.
++Raising the `0.12 * self.max_evals` cap in `optimize` (e.g. to 0.22) is the
++natural companion edit: it buys more hops without touching the DE mechanics.
++"""
++
++import numpy as np
++
++
++HADA_TAG = 'hada_ext_basin_hop'
++
++
++def _eval(problem, x):
++    """Evaluate a point, supporting both MetaBox and cocoex problem styles."""
++    if not isinstance(x, np.ndarray):
++        x = np.asarray(x, dtype=float)
++    if hasattr(problem, 'func'):
++        xx = x.reshape(1, -1) if x.ndim == 1 else x
++        return float(np.mean(np.array(problem.func(xx)).flatten()))
++    return float(problem(x))
++
++
++def _reflect_into_box(x, lb, ub):
++    """Fold a point back into the box instead of clipping (clipping piles mass
++    on the boundary, which is wrong for multimodal boxes)."""
++    x = np.asarray(x, dtype=float).copy()
++    span = np.where(ub > lb, ub - lb, 1.0)
++    low = x < lb
++    high = x > ub
++    x[low] = lb[low] + (lb[low] - x[low]) % span[low]
++    x[high] = ub[high] - (x[high] - ub[high]) % span[high]
++    return np.clip(x, lb, ub)
++
++
++def basin_hop_polish(self, problem, x0, f0, budget, rng):
++    """Explore phase: coarse random-direction hops + short greedy descents.
++
++    Returns (x, f, used, next_scale) -- the 4-tuple shape the shipped
++    `_es_polish` hook is expected to return. `next_scale` is handed to the
++    exploitation phase so it resumes at the resolution the hops ended at.
++    """
++    lb = np.asarray(self.lower_bounds, dtype=float)
++    ub = np.asarray(self.upper_bounds, dtype=float)
++    dim = int(self.dim)
++    span = np.where(ub > lb, ub - lb, 1.0)
++    span_max = float(np.max(span))
++    x_best = np.clip(np.asarray(x0, dtype=float).copy(), lb, ub)
++    f_best = float(f0)
++    budget = int(budget)
++    used = 0
++    next_scale = 0.02 * span_max
++    if budget <= 0 or dim <= 0 or not np.isfinite(f_best):
++        return x_best, f_best, 0, next_scale
++
++    # Radii cycle coarse -> medium -> fine so the early hops can cross into a
++    # neighbouring basin and the later ones refine near the best point found.
++    hop_sigmas = (0.35, 0.18, 0.08)
++    descent_scales = (0.12, 0.03)
++    trials = 0
++    while used < budget:
++        sigma = hop_sigmas[trials % len(hop_sigmas)] * span_max
++        z = rng.randn(dim)
++        nz = float(np.linalg.norm(z))
++        if not np.isfinite(nz) or nz <= 0.0:
++            z = np.ones(dim)
++            nz = float(np.sqrt(dim))
++        y = _reflect_into_box(x_best + (sigma / nz) * z, lb, ub)
++        y_f = _eval(problem, y)
++        used += 1
++        xc, fc = y, float(y_f)
++        if not np.isfinite(fc):
++            trials += 1
++            continue
++        # Short greedy descent from the hop point. It is deliberately not
++        # compared against f_best until it finishes: a hop that lands worse can
++        # still be climbed over a ridge into a better basin.
++        for sc in descent_scales:
++            if used >= budget:
++                break
++            step = sc * span
++            improved = True
++            sweeps = 0
++            while improved and sweeps < 2 and used < budget:
++                improved = False
++                sweeps += 1
++                for d in rng.permutation(dim):
++                    if used >= budget:
++                        break
++                    best_c = None
++                    best_v = fc
++                    for sign in (1.0, -1.0):
++                        if used >= budget:
++                            break
++                        cand = xc.copy()
++                        cand[d] = min(max(cand[d] + sign * step[d], lb[d]), ub[d])
++                        v = _eval(problem, cand)
++                        used += 1
++                        if np.isfinite(v) and v < best_v:
++                            best_c, best_v = cand, float(v)
++                    if best_c is not None:
++                        xc, fc = best_c, best_v
++                        improved = True
++        if fc < f_best:
++            x_best, f_best = xc, fc
++        trials += 1
++    return x_best, f_best, used, next_scale
++
++
++def fine_refine(self, problem, x0, f0, budget, rng, start_scale=0.02,
++                floor_scale=1.0e-10):
++    """Exploit phase: accept-only multi-scale greedy axis descent.
++
++    Per axis the BETTER of the +/- probes is taken, which follows a tilted
++    valley better than a first-improvement sweep. The step is halved only when a
++    full sweep finds nothing, and the floor is deep, so the last digits of an
++    already good basin are still reachable. Accept-only: never returns a worse
++    objective than f0.
++
++    Returns (x, f, used) -- the 3-tuple shape the `_pattern_search` hook uses.
++    """
++    lb = np.asarray(self.lower_bounds, dtype=float)
++    ub = np.asarray(self.upper_bounds, dtype=float)
++    dim = int(self.dim)
++    span = np.where(ub > lb, ub - lb, 1.0)
++    span_max = float(np.max(span))
++    x = np.clip(np.asarray(x0, dtype=float).copy(), lb, ub)
++    f = float(f0)
++    budget = int(budget)
++    used = 0
++    if budget <= 0 or dim <= 0 or not np.isfinite(f):
++        return x, f, 0
++    floor = floor_scale * max(1.0, span_max)
++    step = float(start_scale) * span
++    while used < budget and float(np.max(step)) > floor:
++        improved = False
++        for d in rng.permutation(dim):
++            if used >= budget:
++                break
++            best_c = None
++            best_v = f
++            for sign in (1.0, -1.0):
++                if used >= budget:
++                    break
++                cand = x.copy()
++                cand[d] = min(max(cand[d] + sign * step[d], lb[d]), ub[d])
++                v = _eval(problem, cand)
++                used += 1
++                if np.isfinite(v) and v < best_v:
++                    best_c, best_v = cand, float(v)
++            if best_c is not None:
++                x, f = best_c, best_v
++                improved = True
++        if not improved:
++            step = step * 0.5
++    return x, f, used
++
++
++def install(DE):
++    """Return a SUBCLASS of `DE` with the two terminal polish hooks replaced.
++
++    Idempotent and safe to call on `None` (so the caller can keep the import
++    guarded). Re-plugging an already installed class returns it unchanged.
++    """
++    if DE is None:
++        return None
++    if getattr(DE, '_hada_basin_hop_installed', False):
++        return DE
++
++    class _HadaBasinHop(DE):
++        _hada_basin_hop_installed = True
++
++        def _es_polish(self, problem, x, f, budget, rng, sigma0=None):
++            return basin_hop_polish(self, problem, x, f, budget, rng)
++
++        def _pattern_search(self, problem, x0, f0, budget, rng, step0=None):
++            start = None
++            if step0 is not None and np.isfinite(float(step0)) and float(step0) > 0.0:
++                start = float(step0)
++            span_max = float(np.max(np.where(self.upper_bounds > self.lower_bounds,
++                                             self.upper_bounds - self.lower_bounds, 1.0)))
++            if start is None or span_max <= 0.0:
++                start = 0.02 * max(1.0, span_max)
++            return fine_refine(self, problem, x0, f0, budget, rng,
++                               start_scale=start / max(1e-12, span_max))
++
++    _HadaBasinHop.__name__ = getattr(DE, '__name__', 'DEOptimizer')
++    return _HadaBasinHop

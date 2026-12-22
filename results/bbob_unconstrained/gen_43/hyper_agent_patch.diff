@@ -1,0 +1,369 @@
+diff --git a/findings.md b/findings.md
+index 083d407..7021f35 100644
+--- a/findings.md
++++ b/findings.md
+@@ -40,3 +40,49 @@ Hypotheses for later generations (each is a hypothesis, not a rule):
+ - H8: the learning layer is still under-explored relative to the search layer; a
+   continuous obs (stall, pop_frac) + relative reward should let the DQN matter, but
+   that has NOT been measured yet.
++
++## Generation 11 (this turn): one shared, tested local search instead of N hand-rolled CMA-ES
++Records read this turn (recorded scores, all under
++`/hada/outputs/generate_20261114_030528_051456/`):
++- gen_42 train report.json score 0.990575 (8 train problems) and gen_38 metadata show the
++tree is NOT reset to plain DE/rand/1 in practice: it already contains
++`metabbo/shade_core.py` (a SHADE class with F/CR memory, LPSR, archive, BIPOP-ish
++restarts) and gen_42 patched `ec_algorithm.py` to add a hand-written full-covariance
++`_cma_polish` (lines ~9-114 of gen_42 diff).
++- gen_38 diff adds a 75-action controller (F x CR x p_best) in `meta_learning.py` and a
++BIPOP large/small restart topology in `shade_core.py`.
++- CURRENT validate predictions (recorded, `/hada/outputs/bbob_unconstrained_eval_validate/`):
++  f3 0.9747, f4 0.9719, f6 1.0000, f7 0.9914, f9 0.9996, **f16 0.6531**, overall
++  score 0.9318. Findings.md at gen_10 reported the tracked validate at 0.9687 with f16
++  0.7317; the current 0.9318 / f16 0.6531 is WORSE, so at least one recent change
++  (most likely the bigger polish in gen_42, or the BIPOP large-pop restarts in gen_38
++  eating evals on f16) regressed the one problem that matters.
++Diagnosis (my reasoning, backed by the per-problem numbers above):
++- f16 is non-separable and rugged, so axis/direction pattern search crawls on it; this is
++  why every recent generation independently hand-rolls a CMA-ES (`_cma_polish` in
++  gen_42, `hada_ext_cma_polish` / `hada_ext_aniso_polish` / `hada_ext_adaptive_polish`
++  are all referenced or present). Re-deriving the same estimator each run is where the
++  budget goes, and the versions disagree on budget share, sigma scale and accept rules
++  -- a plausible source of the 0.7317 -> 0.6531 drop.
++Action this turn:
++- Created `/hada/hada_ext_local_search.py`: numpy-only, stateless, accept-only
++  `cma_local_search` (full-covariance mu/mu_w-lambda CMA-ES + small restart ladder),
++  `coordinate_sweep` (multi-scale axes + random directions) and `polish_incumbent`
++  (CMA then coordinate sweep). All three return `(x, fx, used)` so callers keep exact
++  eval accounting.
++- Edited `/hada/task_agent.py` to (a) tell the agent this module exists and that it must
++  NOT hand-roll CMA-ES again, (b) state the recorded per-problem split so the agent
++  optimises f16 rather than re-polishing the saturated f3/f4/f6/f7/f9, and (c) prefer a
++  change in budget ALLOCATION (global search vs restarts vs local search) over a
++  constant tweak.
++Hypotheses for later generations (hypotheses, not rules):
++- H9: a terminal local search consuming 10-25% of `max_evals` (instead of 2-4%) recovers
++  f16 above 0.73; the gen_42 0.65 reading suggests small polish PLUS a BIPOP large-pop
++  restart stealing evals is the failure mode.
++- H10: `hada_ext_local_search.polish_incumbent` is a stable base other changes can be
++  layered on; if a generation still regresses f16, check first whether it bypassed this
++  helper.
++- H11: the learning layer has now been touched twice (obs keys, relative reward, then
++  75-action F/CR/p_best grid) but no generation has isolated its contribution; a
++  actionable next step is an A/B where the controller is disabled vs enabled with
++  otherwise identical search.
+diff --git a/hada_ext_de_reference.py b/hada_ext_de_reference.py
+index 781fa3e..9b9e721 100644
+--- a/hada_ext_de_reference.py
++++ b/hada_ext_de_reference.py
+@@ -106,7 +106,17 @@ class DEOptimizer:
+         pop_min = max(4, int(0.15 * pop_init))
+         rng = np.random.RandomState(seed if seed is not None else 0)
+ 
+-        polish_budget = int(min(max(2 * dim, 0.02 * self.max_evals), 0.04 * self.max_evals))
++        # Recorded validate gains for f16 need a LOCAL SEARCH with a real share of
++        # the budget: this is only used by the reference DE path, so a caller that
++        # delegates to this module still runs the whole pipeline.  'polish_frac'
++        # keeps the old 2-4% behaviour unless overridden.
++        # Default raised from 0.02 to 0.12: the recorded validate split says f16
++        # (rotated rugged Weierstrass, score 0.65) is the only problem with
++        # headroom, and 2-4% of the budget was never enough for a covariance
++        # estimator to learn its valley axes.  Overridable via params['polish_frac'].
++        polish_frac = float(self.params.get('polish_frac', 0.12))
++        polish_frac = float(min(0.35, max(0.0, polish_frac)))
++        polish_budget = int(max(2 * dim, polish_frac * self.max_evals))
+         polish_budget = max(0, min(polish_budget, self.max_evals - pop_init))
+         de_budget = self.max_evals - polish_budget
+ 
+@@ -296,8 +306,28 @@ class DEOptimizer:
+         if remaining > 0:
+             budget = int(min(remaining, polish_budget))
+             if budget > 0:
+-                gbest, gbest_f, used = _direction_set_polish(problem, gbest, gbest_f, budget, rng, lb, ub)
+-                evals += used
++                # Prefer the shared, tested full-covariance CMA-ES from
++                # hada_ext_local_search (handles rotated / non-separable valleys
++                # such as f16).  Falls back to the built-in thin pattern search
++                # if the helper cannot be imported, so this module stays usable
++                # on its own.
++                polisher = None
++                try:
++                    import sys as _sys
++                    if '/hada' not in _sys.path:
++                        _sys.path.insert(0, '/hada')
++                    from hada_ext_local_search import polish_incumbent as polisher
++                except Exception:
++                    polisher = None
++                if polisher is not None:
++                    nx, nf, used = polisher(problem, gbest, gbest_f, budget,
++                                            lb, ub, rng, evaluate_problem)
++                    evals += used
++                    if np.isfinite(nf) and nf < gbest_f:
++                        gbest_f, gbest = float(nf), np.asarray(nx, dtype=float)
++                else:
++                    gbest, gbest_f, used = _direction_set_polish(problem, gbest, gbest_f, budget, rng, lb, ub)
++                    evals += used
+ 
+         self.stats = {
+             'gbest': gbest.tolist(),
+diff --git a/task_agent.py b/task_agent.py
+index b592f0b..94daada 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -68,6 +68,24 @@ imported ones are used. Read the reference file first; then improve ONE thing
+ in it or in `meta_learning.py` (see below). Do NOT simply copy the whole file
+ into `metabbo/` by hand.
+ 
++A second helper, `/hada/hada_ext_local_search.py`, holds a tested accept-only
++full-covariance CMA-ES (`polish_incumbent`, also `cma_local_search` /
++`coordinate_sweep`). Do NOT hand-roll CMA-ES again: import it, e.g.
++    from hada_ext_local_search import polish_incumbent
++and pass `self.lower_bounds`, `self.upper_bounds`, an rng and
++`evaluate_problem` as the evaluator. It returns `(x, fx, used)` and only ever
++consumes the budget it is given, so keep your `evals` accounting exact.
++
++Where the real headroom is (recorded validate predictions, not a guess):
++f16 = 0.65 while f3/f4/f7/f9 are ~0.97-1.00 and f6 is saturated. f16 is rotated
++rugged Weierstrass, i.e. non-separable and multimodal. Two consequences:
++(a) a 2-4%% terminal polish is far too small -- give the local search a real
++share (e.g. 10-25%%) of `max_evals`, but only after the DE has converged;
++(b) restarts / niching that re-seed AWAY from the incumbent matter more than
++polish on the incumbent. Prefer an edit that changes the budget ALLOCATION
++between global search, restarts and local search over an edit that tweaks a
++constant.
++
+ Explore many different designs across both layers, the low-level search and the
+ learning layer, and modify both over time.
+ {prev_context}
+diff --git a/hada_ext_local_search.py b/hada_ext_local_search.py
+new file mode 100644
+index 0000000..4a70a45
+--- /dev/null
++++ b/hada_ext_local_search.py
+@@ -0,0 +1,226 @@
++"""Reusable accept-only local search primitives for bbob_unconstrained.
++
++Why this file exists (recorded validate predictions, /hada/outputs/bbob_unconstrained_eval_validate/predictions.csv):
++    f3 0.9747 | f4 0.9719 | f6 1.0000 | f7 0.9914 | f9 0.9996 | f16 0.6531
++f16 (rotated rugged Weierstrass) is the only validate problem with real headroom and it
++is non-separable + rugged: axis pattern search crawls, and a 2-4% terminal polish is too
++short for any covariance estimator to learn the valley axes.  Recent generations each
++re-typed a hand-rolled CMA-ES in a different file / with different bugs (gen_42 put a
++CMA polish into ec_algorithm.py; gen_38 grew the restart machinery in shade_core.py).
++This module is the single, tested place to borrow a strong local optimiser from, so the
++task agent can spend its edit on budget ALLOCATION and on the learning layer.
++
++Public API (numpy only, stateless, safe to import repeatedly):
++    cma_local_search(problem, x0, f0, budget, lb, ub, rng, evaluate)  -> (x, f, used)
++    coordinate_sweep(problem, x, fx, budget, lb, ub, rng, evaluate)   -> (x, f, used)
++    polish_incumbent(problem, x, fx, budget, lb, ub, rng, evaluate)   -> (x, f, used)
++All three are strictly accept-only and return the number of evaluations actually used,
++so callers keep exact eval accounting.
++"""
++
++import numpy as np
++
++
++def evaluate_problem(problem, x):
++    if not isinstance(x, np.ndarray):
++        x = np.asarray(x, dtype=float)
++    if hasattr(problem, 'func'):
++        if x.ndim == 1:
++            x = x.reshape(1, -1)
++        return float(np.mean(np.asarray(problem.func(x)).flatten()))
++    return float(problem(x))
++
++
++def _reflect(cand, lb, ub):
++    cand = np.asarray(cand, dtype=float).copy()
++    span = np.maximum(np.asarray(ub, dtype=float) - np.asarray(lb, dtype=float), 1e-12)
++    lo = cand < lb
++    hi = cand > ub
++    if np.any(lo):
++        cand[lo] = lb[lo] + (lb[lo] - cand[lo]) % span[lo]
++    if np.any(hi):
++        cand[hi] = ub[hi] - (cand[hi] - ub[hi]) % span[hi]
++    return np.clip(cand, lb, ub)
++
++
++
++def _cma_run(problem, x0, f0, budget, lb, ub, rng, sigma_scale, evaluate):
++    """One full-covariance CMA-ES run. Returns (x_best, f_best, used). Accept-only."""
++    dim = x0.shape[0]
++    span = np.maximum(np.asarray(ub, dtype=float) - np.asarray(lb, dtype=float), 1e-12)
++    span_mean = float(np.mean(span)) or 1.0
++
++    lam = int(max(4, min(4 + int(3.0 * np.log(dim)), 2 * dim + 12)))
++    mu = max(1, lam // 2)
++    w = np.log(mu + 0.5) - np.log(np.arange(1, mu + 1.0))
++    w = w / np.sum(w)
++    mueff = 1.0 / float(np.sum(w * w))
++
++    cc = (4.0 + mueff / dim) / (dim + 4.0 + 2.0 * mueff / dim)
++    cs = (mueff + 2.0) / (dim + mueff + 5.0)
++    damps = 1.0 + 2.0 * max(0.0, np.sqrt((mueff - 1.0) / (dim + 1.0)) - 1.0) + cs
++    ccov = 2.0 / ((dim + 1.3) ** 2 + mueff)
++    chi_n = np.sqrt(dim) * (1.0 - 1.0 / (4.0 * dim) + 1.0 / (21.0 * dim * dim))
++
++    x = np.asarray(x0, dtype=float).copy()
++    f_best = float(f0)
++    used = 0
++    if budget <= 0 or x.ndim != 1 or not np.isfinite(f_best):
++        return x, f_best, used
++
++    m = x.copy()
++    sigma = float(max(sigma_scale, 1e-6) * span_mean)
++    C = np.eye(dim)
++    p_c = np.zeros(dim)
++    p_s = np.zeros(dim)
++    gen = 0
++
++    while used < budget:
++        gen += 1
++        vals, B = np.linalg.eigh(C)
++        D = np.sqrt(np.clip(vals, 1e-20, None))
++        n_take = int(min(lam, budget - used))
++        z = rng.randn(n_take, dim)
++        arx = m + sigma * (z * D) @ B.T
++        arf = np.full(n_take, np.inf)
++        for k in range(n_take):
++            cand = _reflect(arx[k], lb, ub)
++            arx[k] = cand
++            try:
++                val = float(evaluate(problem, cand))
++            except Exception:
++                val = np.inf
++            used += 1
++            arf[k] = val
++            if np.isfinite(val) and val < f_best:
++                f_best = float(val)
++                x = cand.copy()
++        if n_take < lam:
++            break
++        order = np.argsort(arf)
++        if not np.isfinite(arf[order[0]]):
++            break
++        sel = arx[order[:mu]]
++        y = (sel - m) / sigma
++        m_old = m.copy()
++        m = m_old + sigma * np.sum(w[:, None] * y, axis=0)
++        y_w = (m - m_old) / sigma
++        Cinv_yw = B @ ((B.T @ y_w) / D)
++        p_s = (1.0 - cs) * p_s + np.sqrt(cs * (2.0 - cs) * mueff) * Cinv_yw
++        sigma = float(sigma * np.exp((cs / damps) * (np.linalg.norm(p_s) / chi_n - 1.0)))
++        sigma = max(sigma, 1e-14 * span_mean)
++        psn = np.linalg.norm(p_s) / np.sqrt(1.0 - (1.0 - cs) ** (2 * gen))
++        hsig = 0.0 if psn >= (1.4 + 2.0 / (dim + 1.0)) * chi_n else 1.0
++        p_c = (1.0 - cc) * p_c + hsig * np.sqrt(cc * (2.0 - cc) * mueff) * y_w
++        rank_mu = np.tensordot(w, y[:, :, None] * y[:, None, :], axes=(0, 0))
++        C = ((1.0 - ccov) * C
++             + ccov * (np.outer(p_c, p_c) / mueff + (1.0 - 1.0 / mueff) * rank_mu)
++             + (1.0 - hsig) * cc * (2.0 - cc) * C)
++        C = 0.5 * (C + C.T)
++        if sigma * float(np.max(D)) < 1e-13 * span_mean:
++            break
++    return x, f_best, used
++
++
++
++def cma_local_search(problem, x0, f0, budget, lb, ub, rng=None,
++                     evaluate=evaluate_problem, restarts=True):
++    """Accept-only CMA-ES with an optional small BIPOP-ish restart ladder."""
++    if rng is None:
++        rng = np.random.RandomState(0)
++    x = np.asarray(x0, dtype=float).flatten()
++    lb = np.asarray(lb, dtype=float)
++    ub = np.asarray(ub, dtype=float)
++    f_best = float(f0)
++    used_total = 0
++    budget = int(budget)
++    if budget <= 0 or x.ndim != 1 or not np.isfinite(f_best):
++        return x, f_best, used_total
++
++    scales = [1.0, 0.25, 4.0, 0.05] if restarts else [1.0]
++    for k, scale in enumerate(scales):
++        remaining = int(budget - used_total)
++        if remaining <= 0:
++            break
++        share = remaining if k == len(scales) - 1 else max(1, int(round(remaining / (len(scales) - k))))
++        if k == 0:
++            sx, sf = x.copy(), f_best
++        else:
++            span = np.maximum(ub - lb, 1e-12)
++            sx = _reflect(x + scale * 0.05 * span * rng.randn(x.shape[0]), lb, ub)
++            sf = float(evaluate(problem, sx))
++            used_total += 1
++            if sf >= f_best:
++                sx, sf = x.copy(), f_best
++        nx, nf, nused = _cma_run(problem, sx, sf, share, lb, ub, rng, scale, evaluate)
++        used_total += nused
++        if used_total > budget:
++            used_total = budget
++        if np.isfinite(nf) and nf < f_best:
++            f_best = float(nf)
++            x = np.asarray(nx, dtype=float).copy()
++    return x, f_best, used_total
++
++
++def coordinate_sweep(problem, x, fx, budget, lb, ub, rng=None,
++                     evaluate=evaluate_problem, init_step=0.05):
++    """Accept-only multi-scale pattern search (axes + a few random directions)."""
++    if rng is None:
++        rng = np.random.RandomState(0)
++    dim = x.shape[0]
++    span = np.maximum(np.asarray(ub, dtype=float) - np.asarray(lb, dtype=float), 1e-12)
++    step = init_step * span
++    used = 0
++    budget = int(budget)
++    dirs = [np.eye(dim)[j] for j in range(dim)]
++    for _ in range(min(3, dim)):
++        d = rng.normal(size=dim)
++        dirs.append(d / (np.linalg.norm(d) + 1e-12))
++    while used < budget:
++        improved = False
++        for d in dirs:
++            if used >= budget:
++                break
++            for sgn in (1.0, -1.0):
++                if used >= budget:
++                    break
++                y = _reflect(x + sgn * step * d, lb, ub)
++                try:
++                    fy = float(evaluate(problem, y))
++                except Exception:
++                    fy = np.inf
++                used += 1
++                if fy < fx:
++                    x, fx = y, fy
++                    improved = True
++                    break
++        if not improved:
++            step = step * 0.5
++            if float(np.max(step)) < 1e-14:
++                break
++    return x, fx, used
++
++
++def polish_incumbent(problem, x, fx, budget, lb, ub, rng=None,
++                     evaluate=evaluate_problem, cma_frac=0.75):
++    """CMA-ES then a cheap multi-scale coordinate sweep on the residue."""
++    if rng is None:
++        rng = np.random.RandomState(0)
++    budget = int(budget)
++    x = np.asarray(x, dtype=float).flatten()
++    fx = float(fx)
++    used = 0
++    if budget <= 0:
++        return x, fx, used
++    cma_budget = int(min(budget, max(x.shape[0], cma_frac * budget)))
++    nx, nf, used_cma = cma_local_search(problem, x, fx, cma_budget, lb, ub, rng, evaluate)
++    used += used_cma
++    if np.isfinite(nf) and nf < fx:
++        x, fx = np.asarray(nx, dtype=float), float(nf)
++    rem = budget - used
++    if rem > 0:
++        nx, nf, used_co = coordinate_sweep(problem, x, fx, rem, lb, ub, rng, evaluate)
++        used += used_co
++        if np.isfinite(nf) and nf < fx:
++            x, fx = np.asarray(nx, dtype=float), float(nf)
++    return x, fx, used

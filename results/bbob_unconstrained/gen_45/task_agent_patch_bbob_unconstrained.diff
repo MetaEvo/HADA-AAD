@@ -1,0 +1,75 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 42fd190..e2d5a68 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -171,6 +171,19 @@ class DEOptimizer:
+         effective_seed = seed if seed is not None else SEED
+         rng = np.random.RandomState(effective_seed)
+ 
++        # Alternating BIPOP-style restart topology state.  The DE alone can
++        # lock onto one basin; after a long stall we re-enter a *broad global
++        # phase* (large trajectory) alternating with a *tight local* one
++        # (small trajectory).  Each restart reseeds the incumbent and gets a
++        # fresh population, which is what the best recorded lineages shared.
++        pop_init = pop_size
++        stall = 0
++        stall_limit = max(8, int(30 * self.dim / max(1, pop_size)) + 6)
++        restarts = 0
++        bipop_large_frac = float(self.params.get('bipop_large_frac', 2.0))
++        bipop_small_frac = float(self.params.get('bipop_small_frac', 0.25))
++        restart_scale = float(self.params.get('restart_scale', 0.3))
++
+         # Initialize population - uniform random initialization
+         pop = rng.uniform(lb, ub, (pop_size, self.dim))
+         
+@@ -251,6 +264,10 @@ class DEOptimizer:
+             
+             # Compute reward: 1 if improved, 0 otherwise
+             improved = 1.0 if gbest_f < prev_gbest_f else 0.0
++            if improved > 0.0:
++                stall = 0
++            else:
++                stall += 1
+             
+             # Store transition in controller's replay buffer (only during training)
+             if self.controller is not None and train:
+@@ -260,6 +277,39 @@ class DEOptimizer:
+                 if hasattr(self.controller, 'store_reward'):
+                     self.controller.store_reward(improved, next_obs, is_done)
+             
++            # Alternating BIPOP-style stagnation restart: after a long plateau,
++            # re-enter a broad global phase (large trajectory) alternating with
++            # a tight local one (small trajectory).  The incumbent is reseeded
++            # and the population is refilled, which is how the best recorded
++            # lineages escaped local basins on f16 without a big polish.
++            if stall >= stall_limit and evals < search_limit - 4 and restarts < 12:
++                restarts += 1
++                remain = search_limit - evals
++                if (restarts % 2 == 1) and remain >= 4 * pop_init:
++                    new_size = int(round(pop_init * bipop_large_frac))
++                else:
++                    new_size = int(round(pop_init * bipop_small_frac))
++                new_size = int(max(4, min(new_size, max(4, remain // 2))))
++                if new_size > pop_init:
++                    amp = span
++                else:
++                    amp = span_safe * restart_scale * (0.5 ** restarts)
++                cand = gbest[None, :] + rng.randn(new_size, self.dim) * amp
++                cand = np.clip(cand, lb, ub)
++                pop = cand
++                pop_size = new_size
++                fitness = np.full(pop_size, np.inf)
++                for k in range(pop_size):
++                    if evals >= search_limit:
++                        break
++                    fitness[k] = evaluate_problem(problem, pop[k])
++                    evals += 1
++                worst = int(np.argmax(fitness))
++                pop[worst] = gbest.copy()
++                fitness[worst] = gbest_f
++                stall = 0
++                stall_limit = max(8, int(30 * self.dim / max(1, pop_size)) + 6)
++
+             done = (evals >= search_limit)
+ 
+         # Endgame: spend the reserved budget on a direction-set polish of the

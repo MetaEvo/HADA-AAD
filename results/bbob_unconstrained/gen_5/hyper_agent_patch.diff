@@ -1,0 +1,276 @@
+diff --git a/findings.md b/findings.md
+index d859885..062ed1d 100644
+--- a/findings.md
++++ b/findings.md
+@@ -2,4 +2,40 @@
+ 
+ Knowledge accumulated across generations. Read this before planning changes.
+ 
+-Append a short section per generation: what was tried, what worked, what failed, and the reasoning behind each conclusion.
+\ No newline at end of file
++Append a short section per generation: what was tried, what worked, what failed, and the reasoning behind each conclusion.
++
++## Generation 5 (hyper-agent turn; nothing scored yet)
++- Recorded facts used: validate best scores over 5 iterations were
++  [0.86316, 0.96463, 0.96463, 0.96463, 0.96463] with best lineage genids
++  ['initial', 1]. Train report.json scores: initial 0.8632, gen_1 0.9903,
++  gen_4 0.9890. So gen_1 is still the best measured configuration; gen_2 (0.9561)
++  was worse and gen_3 never produced a patch.
++- Recorded fact that shaped this turn: the `ec_algorithm.py` diff pre-image index
++  is `a0bbda6` in BOTH gen_1 and gen_4 (and gen_2 differs only in the diff body).
++  That means each later generation's patch was built against the reset baseline,
++  not against the previous patch. The lineage therefore never accumulated
++  mechanisms; each generation re-added roughly the same thing (R1/R2/R3).
++  Hypothesis (reasoning, not measured): this is the main reason the lineage
++  plateaued at 0.9646 after gen_1 rather than climbing.
++- Changes this turn:
++  1. `/hada/hada_ext_bbob_guide.md` created as the SINGLE authoritative guide:
++     recorded score table, explicit "source is reset, mechanisms are often
++     missing" note, restore recipes R1-R4, a ranked untried queue L2/L3/L4/L7/
++     L8/L9 and M1-M5, and the hard API/budget constraints.
++  2. `task_agent.py`: instruction now tells the agent it designs blind, requires
++     it to view the sources in step 0, to restore any missing recipe AND add exactly
++     one new mechanism in the same patch, adds a hard budget-accounting rule, and
++     requires the final reply to name the mechanism ids it applied for attribution.
++     `max_tool_calls` raised 40 -> 70 because a restore+new patch needs many small
++     edits.
++  3. `hyper_agent.py`: work steps now include 2a (verify inheritance first) and
++     2b (keep the one guide current, no second competing guide). Also wrapped the
++     meta-agent call in a 3-attempt retry because gen_3 lost a generation to
++     `RuntimeError: ... returned an empty response with finish_reason=stop`.
++- Hypotheses to test, explicitly not laws: (H1) a task agent told to restore R1-R3
++  and add exactly one new mechanism in one patch will beat gen_1's 0.9646 on
++  validate; (H2) the Powell direction-set polish of gen_4 was correct in shape but
++  under-budgeted and too late, so L2/L7 (bigger and repeatedly-scheduled local
++  phases) are the highest-value next mechanisms; (H3) the retry loop raises how many
++  generations produce a scorable patch, which is a prerequisite for any of the above
++  to be measurable.
+\ No newline at end of file
+diff --git a/hyper_agent.py b/hyper_agent.py
+index bdecc63..23da9e2 100644
+--- a/hyper_agent.py
++++ b/hyper_agent.py
+@@ -45,6 +45,8 @@ Inputs:
+ Work:
+ 1. Read `/hada/findings.md`, the latest generation results, and the current sources.
+ 2. Decide what is holding performance back and fix it by changing the task agent, your own prompt, or a new helper file. Draw on the generation diffs and `/hada/findings.md` to see what is already covered. Both layers, the low-level search and the learning layer, must keep being explored and modified.
++2a. Verify inheritance before designing anything new. `metabbo/` is often reset to the plain baseline and the mechanisms that scored well earlier are absent (the diffs show the same pre-image hash `a0bbda6` for gen_1, gen_2 and gen_4). View the current sources first; if a mechanism that already scored is missing, the highest-value change this generation is to make the task agent restore it AND add one new mechanism in the same patch.
++2b. Keep `/hada/hada_ext_bbob_guide.md` current in the same generation that scores something: update its recorded-score table and move tried mechanisms into a "already applied" list. Do not create a second competing guide file.
+ 3. Apply the change with the `editor` tool: `str_replace` for an existing file, `insert` for adding lines, `create` for a brand new helper file. Reading files is not a change. Prefer several small, targeted edits over one large rewrite; a large `new_str` is the usual cause of malformed tool calls.
+ 4. Append what you learned to `/hada/findings.md`: what worked and what failed, and why you believe so, based on the recorded evaluation results. State clearly whether an observation comes from the recorded scores or is your own reasoning. One small result is not a law: write it as a hypothesis, not as a rule later generations may not test.
+ 5. Reply with:
+@@ -53,13 +55,29 @@ Work:
+ </json>
+ """
+ 
+-        new_msg_history = chat_with_agent(
+-            instruction, 
+-            model=self.model, 
+-            msg_history=[], 
+-            logging=self.log, 
+-            tools_available=['edit'], 
+-            require_tool=['str_replace', 'insert', 'create'],
+-            multiple_tool_calls=True,
+-            max_tool_calls=40,
+-        )
+\ No newline at end of file
++        # gen_3 lost a whole generation to a transient model error
++        # (`RuntimeError: ... returned an empty response with finish_reason=stop`).
++        # Retry with the accumulated history so a scorable patch is not thrown away.
++        last_error = None
++        new_msg_history = []
++        for attempt in range(3):
++            try:
++                new_msg_history = chat_with_agent(
++                    instruction,
++                    model=self.model,
++                    msg_history=new_msg_history,
++                    logging=self.log,
++                    tools_available=['edit'],
++                    require_tool=['str_replace', 'insert', 'create'],
++                    multiple_tool_calls=True,
++                    max_tool_calls=40,
++                )
++                break
++            except Exception as exc:  # noqa: BLE001 - best-effort retry
++                last_error = exc
++                self.log(
++                    f"Meta agent attempt {attempt + 1} failed: {exc!r}"
++                )
++        if last_error is not None and not new_msg_history:
++            raise last_error
++        return new_msg_history
+\ No newline at end of file
+diff --git a/task_agent.py b/task_agent.py
+index 0b3b161..0aaaf89 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -51,18 +51,39 @@ The files under `/hada/metabbo/`:
+ - `param_controller.py`: the abstract controller interface any learning layer must implement.
+ - `dqn_model.pt`: a saved checkpoint.
+ 
+-Explore many different designs across both layers, the low-level search and the learning layer, and modify both over time.
++You design blind: you cannot execute code, and the harness trains and scores the
++algorithm after you finish. Make only changes you are confident compile, keep the
++constructible signatures intact, and leave no debug output in `metabbo/`.
++
++Step 0, before designing anything new: read `/hada/hada_ext_bbob_guide.md` and
++`/hada/findings.md` (both short and authoritative), then VIEW the current sources.
++`metabbo/` is reset to the plain baseline between generations, so a mechanism that
++scored well earlier is often absent. If a restore recipe in the guide's section 3 is
++missing, restore it in this patch; then add exactly ONE new mechanism from the
++guide's section 4, on top of it. Restoring without adding something new, or adding
++something new into an already-restored baseline, are both acceptable outcomes only
++if you say which is the case.
++
++Explore both layers, the low-level search (`ec_algorithm.py`) and the learning layer
++(`meta_learning.py`), over successive generations.
+ {prev_context}
+ Rules:
+-1. Read the source code first.
++1. Read the source code first, including `/hada/hada_ext_bbob_guide.md` and `/hada/findings.md`.
+ 2. Apply the change with the `editor` tool: `str_replace` for an existing file, `insert` for adding lines. Reading files is not a change. Prefer several small, targeted edits over one large rewrite; a large `new_str` is the usual cause of malformed tool calls.
+ 3. One coherent change; keep the code runnable and keep signatures matching their callers.
+ 4. Change only what is needed, and keep `domains/{domain}/` read-only: it defines how your algorithm is scored and must not be altered.
+-5. Modify both layers over time; do not stay on one.
+-
+-When the change is applied, reply with:
++5. Budget accounting is a hard constraint: one `evals` counter, incremented on every
++   `evaluate_problem` call including initialisation, restarts and polish, never above
++   `max_evals`, and the final `stats['evals']` accurate. `stats` must keep its existing
++   keys. `evaluate_problem` must keep handling both problem styles.
++6. Modify both layers over time; do not stay on one.
++
++When the change is applied, reply with a `response` field that names the
++mechanism(s) you applied (restore recipe id and/or new mechanism id from the
++guide) and the problem you expect it to help, so later generations can attribute
++scores:
+ <json>
+-{{"response": ""}}
++{{"response": "applied R1+R2+R3 (already present) plus L7 memetic schedule; expects f16/validate to improve"}}
+ </json>"""
+         new_msg_history = chat_with_agent(
+             instruction,
+@@ -71,7 +92,9 @@ When the change is applied, reply with:
+             logging=self.log,
+             tools_available=['edit'],
+             multiple_tool_calls=True,
+-            max_tool_calls=40,
++            # Restoring 2-3 recipes plus one new mechanism is several small edits;
++            # gen_1's patch alone needed ~10 tool calls.
++            max_tool_calls=70,
+             require_tool=['str_replace', 'insert', 'create'],
+         )
+ 
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+new file mode 100644
+index 0000000..ce476c8
+--- /dev/null
++++ b/hada_ext_bbob_guide.md
+@@ -0,0 +1,106 @@
++# BBOB-Unconstrained Design Guide (authoritative, keep this current)
++
++Read this together with `/hada/findings.md` before choosing a direction. Numbers
++below are `recorded`, not guessed, unless a line says otherwise.
++
++## 1. How you are scored, and what is left to win
++- Per problem: `RI = (initial_gbest_f - gbest_f) / (initial_gbest_f - opt_val)`,
++  clipped to [0, 1]. Reaching the initial population best scores 0; the optimum scores 1.
++- 8 problems form the training sweep (the DQN is trained on them), 6 hold-out problems
++  form the validate split.
++- The generation loop ranks candidates by the **validate** score, not the train score.
++- Recorded validate scores (`outputs/.../progress_info_*.txt`): gen_initial 0.8632,
++  gen_1 0.9646, gen_2 0.9561, gen_3 crashed before producing a patch, gen_4 did not beat
++  gen_1. So gen_1's mechanism set is still the best measured configuration.
++- Recorded train scores (`report.json` per generation): gen_initial 0.8632, gen_1 0.9903,
++  gen_4 0.9890. The train sweep is essentially saturated; the learned controller no
++  longer makes a visible difference there.
++- Recorded gen_initial per-problem losses were concentrated in the multimodal problems
++  (f6 Attractive Sector 0.69, f16 Weierstrass 0.67); gen_1 pushed every recorded train
++  problem to >= 0.98. Reasoning (not measured): what is left is (a) local endgame
++  accuracy on rotated/rugged basins and (b) robustness across problem instances, which
++  is exactly what the validate split punishes.
++
++## 2. What you inherit (evidence from logs)
++- The container resets `metabbo/` to the recorded commit, then re-applies only patch
++  files of the selected parent lineage. gen_2 and gen_3 produced no scorable patch, so
++  later generations were evaluated with patches built against the SAME baseline file:
++  the `ec_algorithm.py` diff index is `a0bbda6` in gen_1, gen_2 AND gen_4.
++- Consequence: do NOT assume an earlier generation's mechanism is present. View the
++  source first. If a recipe in section 3 is missing, restore it in this patch AND add
++  your one new mechanism in the same patch. "One new mechanism per generation on top of
++  a freshly reset baseline" is why the lineage stopped improving after gen_1.
++
++## 3. Restore recipes (only what is missing; apply verbatim-ish)
++R1 Stagnation restart (present in the scored gen_1 run). Keep `stall`, reset it on a
++   gbest improvement; `stall_limit = max(8, int(30*dim/max(1,pop_size))+6)`. On trigger
++   keep the incumbent as individual 0, keep the best `max(1,new_size//4)` individuals,
++   fill the rest with half `gbest + randn(dim)*0.2*(ub-lb)` and half uniform;
++   `new_size = max(10, int(pop_size*0.75))`; count one eval per new sample; update
++   gbest; reset stall. Guard `pop_size > 10` and remaining budget.
++R2 Reserved endgame budget (present in gen_1).
++   `polish_budget = int(min(max(2*dim, 0.05*max_evals), 0.12*max_evals))`,
++   `search_limit = max(pop_size, max_evals - polish_budget)`, DE loop stops at
++   `search_limit`, the polish gets the rest.
++R3 Learning layer (present in gen_1). Observation
++   `[progress, rel_improve, gbest_f_norm, stall_frac, gap_norm]` with `obs_dim=5`,
++   `stall_frac = stall/stall_limit`, `gap_norm = tanh(log1p(|init_f-gbest_f|)/10)`.
++   `store_reward(improved, next_obs, done)` once per generation and `done` true when the
++   search budget is exhausted (not always False). `load()` tolerates a width-mismatched
++   checkpoint: copy only shape-matching entries, refresh `target_net`.
++R4 What the polish itself does. gen_1 used a coordinate pattern search; gen_4 replaced it
++   with a Powell-style direction-set search (moves in a normalized [0,1]^dim box,
++   directions replaced by accepted displacement vectors). Recorded: gen_4 did not beat
++   gen_1, so the direction-set polish alone was NOT enough. Keep the direction-set code
++   (it is the only polish that can follow rotated ridges) and add a schedule from L7.
++
++## 4. Ranked queue of new mechanisms (pick exactly ONE per generation, and say why)
++L1 Direction-set / Powell polish: already applied in gen_4 (see R4).
++L2 Larger, earlier polish budget: give the local stage 20-30% of `max_evals`, start
++   `step = 0.05*(ub-lb)` instead of 0.1, and start it after a restart rather than only
++   at the very end. Cheapest change that can raise endgame accuracy.
++L3 IPOP-style scheduled restarts: restart every fixed slice of the budget with a
++   population that GROWS (pop*2 on even restarts, capped by remaining budget), always
++   keeping the global best. Different from R1's threshold trigger.
++L4 Mixed mutation: alternate DE/rand/1 (explore) and DE/current-to-best/1 (exploit) on
++   a progress schedule instead of one fixed mutation.
++L7 Memetic schedule (recommended first): alternate a short DE phase with a short local
++   phase every ~20% of the budget (restart the local phase from the current gbest each
++   time) instead of a single terminal polish. Reasoning: on a rugged basin the incumbent
++   is still moving when the budget ends, so one terminal polish starts too late.
++L8 Reflection-based boundary handling: replace `x -> clip(x, lb, ub)` with
++   `x -> lb + (lb - x)` / `ub - (x - ub)` and a final clip. Pure clipping piles
++   individuals on the box edge and biases the search away from boundary optima.
++L9 Best-of-runs multi-start: split the budget into 2 independent DE runs with different
++   initialisations (e.g. 55% / 45%), keep the best incumbent. Reasoning: improves
++   robustness across instances, which is what the validate split measures.
++M1 Continuous log-space reward: `log1p(max(0, init_f - f_new))` instead of 1/0 on a
++   global-best improvement. On multimodal problems the binary reward is almost always 0.
++M2 Per-sweep epsilon schedule: `reset()` restarts epsilon at 1.0 and decays over the
++   sweep; a single global decay means later problems are trained fully greedy.
++M3 Action space: add a "hold previous F/CR" action (or a population-shrink factor);
++   `step` must still return a dict with float `F` and `CR`.
++M4 Richer observation: add `dim/50`, `evals/max_evals`, and population diversity
++   (fitness std or mean pairwise distance). Keep the tolerant loader.
++M5 Controller ablation: if the controller emits mediocre parameters, let it return the
++   best fixed F/CR (e.g. F=0.5, CR=0.1 for separable problems). A cheap way to prove
++   whether the DQN is a lever at all.
++
++## 5. Hard constraints (breaking these scores 0)
++- `DEOptimizer(dim, lower_bounds, upper_bounds, max_evals, params=..., controller=...,
++  swarm_size=40)` must stay constructible; `optimize(problem, train=..., seed=...)`
++  returns `(gbest, stats)` with keys `gbest`, `gbest_f`, `evals`, `iterations`,
++  `initial_gbest_f`, `initial_population_best`, `initial_population_positions`,
++  `initial_population_fitness`.
++- `DiscreteDQNController(model_path=..., training=..., seed=...)`; methods `reset`,
++  `step`, `store_reward`, `get_total_loss`, `get_sweep_return`; attribute `net`.
++  `step` must return a dict containing float `F` and `CR`.
++- `evaluate_problem(problem, x)` returns a scalar float and handles both MetaBox
++  (`problem.func`, 2D input) and cocoex (`problem(x)`).
++- `dqn_model.pt` may be missing or shape-mismatched; never crash on it.
++- Budget accounting: exactly one `evals` counter, incremented on every
++  `evaluate_problem` call including initialisation, restarts and polish; never exceed
++  `max_evals`; the final `stats['evals']` must be accurate.
++- Defensive code: you cannot execute it, so define every local you use (e.g. an
++  unused `span_safe` is harmless, an undefined one is a crash), keep imports that
++  already exist, and leave no prints or debug I/O in `metabbo/`.

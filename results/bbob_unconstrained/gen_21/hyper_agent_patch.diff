@@ -1,0 +1,447 @@
+diff --git a/findings.md b/findings.md
+index 4e79516..e48c54d 100644
+--- a/findings.md
++++ b/findings.md
+@@ -25,3 +25,67 @@ Append a short section per generation: what was tried, what worked, what failed,
+   mechanisms should produce a targeted multimodal improvement and raise f6/f16
+   rather than over-engineer easy problems. A shaped continuous reward with a
+   richer observation should let the controller matter. Neither has been scored yet.
++
++## Generation 2 (from the gen_1..gen_20 lineage, head = gen_20)
++
++MEASURED (validate split, /hada/outputs/bbob_unconstrained_eval_validate/
++report.json + predictions.csv, 5 seeds, mean 0.9429):
++  f3 0.9609, f4 0.9526, f6 1.0000, f7 0.9909, f9 0.9997, f16 0.7537.
++Train split (8 problems) is 0.9888. So f6 went from 0.69 (the gen-1 worry) to
++1.0000 - SOLVED. The remaining validate loss is f16 Weierstrass (0.041 of the
++0.057 total gap) plus f4/f3 (~0.015).
++
++MEASURED (progress_info): best-ever lineage is gen_10 at 0.97945 (validate);
++gens 11..20 all sit at 0.97945, i.e. ten generations with zero improvement.
++The gen_20 diff did touch BOTH layers (fine ES from 0.01 span with a 1e-11
++floor, a basin hop, a rotated pattern search, a 4-stage terminal polish; plus
++a stagnation-penalty reward term in store_reward), so the plateau does NOT
++come from 'only one layer being edited'. Hypothesis: the basin-hop MECHANISM
++the agent reached for is wrong, not missing.
++
++OWN REASONING (not measured): gen_20's `_basin_hop` replaces the incumbent
++only when the RAW landing point already beats it (`if cf < f`). A deeper
++Weierstrass basin whose rim is above the incumbent therefore has its landing
++rejected, is never polished, and is never visited; the hop degenerates into
++downhill walking inside the basin evolution already found. The older
++hada_ext_f16_polish helper had the same structural flaw (its basin_hop also
++gated on `cf < f` before polishing).
++
++ACTION THIS GENERATION:
++- New helper /hada/hada_ext_basin_explore.py: fine_es (accept-only (1+1)-ES,
++  0.01 span start, 1e-13 span floor, reheat after 2 winless rounds) and
++  explore_basins (radius ladder 0.60..0.04 span with POLISH-THEN-COMPARE:
++  every landing gets a short fine_es BEFORE it is compared to the incumbent).
++  install(DE) overrides _es_polish/_pattern_search (hooks any SHADE-era
++  ec_algorithm has) and wraps optimize() to reserve 22% of max_evals for the
++  exploration and write the improved gbest_f back into stats. Idempotent
++  marker `_hada_basin_installed`; returns DE unchanged when not runnable.
++- task_agent.py prompt rewritten around the MEASURED per-problem ledger (f6
++  marked solved), naming the polish-then-compare mechanism gap and quoting
++  the wiring snippet verbatim (append at EOF; never append twice). The
++  learning-layer ask stays concrete: continuous reward + a remaining-gap
++  observation feature + MUST keep the tolerant load().
++
++HYPOTHESES (UNMEASURED):
++- H1: polish-then-compare lifts f16 from 0.75 to >=0.90, because a landing in
++  a deeper-but-higher-rimmed basin can finally survive. Predicted validate
++  mean 0.97-0.98.
++- H2: if f16 moves but stalls near 0.85-0.90, the next lever is the radius
++  ladder (Weierstrass basins sit ~0.1-0.3 span apart, so the 0.60/0.35 rungs
++  may be wasted evals); try a tighter ladder before raising the polish budget.
++- H3: diagnostic to keep: if a generation scores byte-identical to its parent,
++  FIRST check that `_hada_basin_installed` reached the constructed class
++  (lesson from gen_17's silent no-op). Checkable now from the eval record:
++  stats['hada_basin_explore'] is set to True when the exploration actually ran.
++- H4 (robustness, own reasoning): the helper's optimize() forwards *args/**kwargs
++  to super().optimize because generations differ in the name/shape of that
++  third argument; if a future ec_algorithm changes the signature the wiring
++  still runs instead of raising TypeError mid-eval. stats['evals'] is clamped
++  to max_evals so the harness never sees an over-count.
++
++NOTE for the next generation: nobody has yet MEASURED whether the validate
++split reports the same 6 problems after a task-agent change. Report-level
++scores (0.943 validate vs 0.989 train) are the only checked numbers here; the
++per-problem numbers come from predictions.csv of that single run, so treat
++'f16 is the bottleneck' as a strong but single-run observation, and re-read
++predictions.csv each generation before repeating it.
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+index 99c9bb2..a1172fe 100644
+--- a/hada_ext_bbob_guide.md
++++ b/hada_ext_bbob_guide.md
+@@ -1,5 +1,11 @@
+ # BBOB-Unconstrained Design Guide
+ 
++**OUT-OF-DATE NUMBERS (kept only for the scoring formula).** The per-problem
++figures below are from generation 1 and have been superseded. The authoritative,
++current ledger is in `findings.md` (and repeated in the task_agent prompt): the
++validate split is now f3 0.96, f4 0.95, f6 1.00 (SOLVED), f7 0.99, f9 1.00,
++f16 0.75. f16 is the only problem with real headroom.
++
+ Read this before choosing a direction.
+ 
+ ## Scoring (do not change)
+diff --git a/hyper_agent.py b/hyper_agent.py
+index bdecc63..3bf9695 100644
+--- a/hyper_agent.py
++++ b/hyper_agent.py
+@@ -45,6 +45,19 @@ Inputs:
+ Work:
+ 1. Read `/hada/findings.md`, the latest generation results, and the current sources.
+ 2. Decide what is holding performance back and fix it by changing the task agent, your own prompt, or a new helper file. Draw on the generation diffs and `/hada/findings.md` to see what is already covered. Both layers, the low-level search and the learning layer, must keep being explored and modified.
++
++Standing diagnosis to check first (do not take it on faith; verify against the
++latest records). Lamarckian-style re-diagnosis is the point: several recent
++generations plateaued while the task agent WAS editing both layers, which
++usually means the mechanism it keeps reaching for is subtly wrong rather than
++absent. Confirm in the latest diffs whether a basin-hop / restart actually
++retains far-from-incumbent candidates, whether terminal polish really goes
++below ~1e-6 of the box span, and whether the learning layer's reward still
++collapses to ~0 for most steps. If a proposed mechanism's acceptance test
++rejects exactly the candidates that would fix the bottleneck, say so plainly
++in the task agent prompt. When you add a helper, ship the exact wiring snippet
++AND an idempotent marker attribute so a silent no-op is detectable from the
++next generation's scores.
+ 3. Apply the change with the `editor` tool: `str_replace` for an existing file, `insert` for adding lines, `create` for a brand new helper file. Reading files is not a change. Prefer several small, targeted edits over one large rewrite; a large `new_str` is the usual cause of malformed tool calls.
+ 4. Append what you learned to `/hada/findings.md`: what worked and what failed, and why you believe so, based on the recorded evaluation results. State clearly whether an observation comes from the recorded scores or is your own reasoning. One small result is not a law: write it as a hypothesis, not as a rule later generations may not test.
+ 5. Reply with:
+diff --git a/task_agent.py b/task_agent.py
+index 46910d7..7dd81ba 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -55,18 +55,67 @@ Be aware: you cannot execute the code. You design blind, and the harness trains
+ scores the algorithm after you finish. So make the change you are most confident in,
+ keep it runnable, and don't leave debugging output in the algorithm.
+ 
+-Read `/hada/hada_ext_bbob_guide.md` before choosing a direction: it records the
+-scoring formula, which problems actually limit the score, and which mechanisms
+-usually help. It is a guide, not a law; you may test alternatives.
+-
+-A cheap high-value strategy when unsure: target the multimodal / multi-funnel
+-problems named in the guide at the low-level search layer (adaptive population,
+-restart on stagnation, mixed mutation, light local search), OR strengthen the
+-learning layer (reward shaping, richer observation, better action resolution).
+-Do both over successive runs.
++MEASURED LEDGER you should reason from. The most recent 5-seed VALIDATE split
++(the split that actually decides the score) scored 0.943 and broke down as:
++  f3 Rastrigin      0.9609
++  f4 Bueche-Rastr.  0.9526
++  f6 AttractiveSec  1.0000   (solved)
++  f7 StepEllipsoid  0.9909
++  f9 Rosenbrock rot 0.9997
++  f16 Weierstrass   0.7537   <- 0.041 of the 0.057 total gap
++f6 is DONE; do not spend a run on it. The TRAIN split already scores 0.9888,
++so this is not overfitting. It is f16 (and secondarily f3/f4): the algorithm
++lands in a good-but-not-global basin and then refines it only to ~1e-6, while
++f16's incumbent is still ~13 absolute above its optimum. That is a MECHANISM
++gap, not a constant to tune (stricter iteration caps, bigger populations and
++plain step-size tweaks have been tried and did not move the plateau).
++
++REUSABLE HELPER (read it; do not rewrite it): `/hada/hada_ext_basin_explore.py`
++is numpy-only and self-contained. It provides:
++  - `fine_es`: accept-only (1+1)-ES, start 0.01 span, floor 1e-13 span, reheat.
++    The shipped pattern search stops at 1e-6 span, which is why f16 starves.
++  - `explore_basins`: the mechanism the naive hop lacks -- it POLISHES every
++    landing of a radius ladder (0.60..0.04 span) with a short fine_es BEFORE
++    comparing. A hop that only accepts a raw landing that already beats the
++    incumbent can never cross the rim of a deeper basin, so it just walks
++    downhill inside the basin evolution already found. Polish-then-compare
++    finds a basin by its polished depth. Every stage is accept-only, so the
++    recorded best can never get worse and a failed exploration costs evals,
++    never score.
++  - `install(DE)` returns a SUBCLASS (marker `_hada_basin_installed`, no-op if
++    the class is not runnable) and `wiring_snippet()` returns the exact text.
++Two wiring rules, learned the hard way:
++  (1) Append the snippet at the very END of ec_algorithm.py so the final
++      `DEOptimizer = install(DEOptimizer)` binding wins; a second append can
++      shadow it, so never append twice.
++  (2) Use `install`, never subclass by hand -- a silent no-op is detectable by
++      the marker, a hand-written subclass that crashes mid-run is not.
++Do not reintroduce mirrored/opposing-sample pairs; that measured as a
++regression in an earlier generation.
++
++LEARNING-LAYER DIRECTION for this run (both layers must keep moving). The
++controller's store_reward gets a rel-gain reward that is ~0 for long stretches
++on f16, so the DQN has almost no gradient. Keep the reward CONTINUOUS and add
++an explicit remaining-gap feature (log distance from `gbest_f` to the problem
++optimum, or a progress/evals ratio) so the policy can tell "still far from the
++optimum" from "converged", and make sure `load()` still tolerates a changed
++obs_dim (skip shape-mismatched keys, never crash). If you change obs_dim you
++MUST keep the tolerant load, or evaluation dies on the old checkpoint.
+ {prev_context}
++The EXACT wiring to append at the end of `/hada/metabbo/ec_algorithm.py` (copy it
++verbatim; it is also returned by `wiring_snippet()` in the helper):
++
++# --- hada_ext_basin_explore wiring (append at the very END of this file) ---
++import importlib.util as _hada_uil
++_spec = _hada_uil.spec_from_file_location(
++    'hada_ext_basin_explore', '/hada/hada_ext_basin_explore.py')
++_mod = _hada_uil.module_from_spec(_spec)
++_spec.loader.exec_module(_mod)
++if not getattr(DEOptimizer, '_hada_basin_installed', False):
++    DEOptimizer = _mod.install(DEOptimizer)
++
+ Rules:
+-1. Read the source code first (including `/hada/hada_ext_bbob_guide.md`).
++1. Read the source code first: `metabbo/ec_algorithm.py`, `metabbo/meta_learning.py`, and `/hada/hada_ext_basin_explore.py`. Do NOT rely on the older `/hada/hada_ext_bbob_guide*.md` numbers; its per-problem figures are from the very first generation and are superseded by the ledger above.
+ 2. Apply the change with the `editor` tool: `str_replace` for an existing file, `insert` for adding lines. Reading files is not a change. Prefer several small, targeted edits over one large rewrite; a large `new_str` is the usual cause of malformed tool calls.
+ 3. One coherent change; keep the code runnable and keep signatures matching their callers. Check the constraints in the guide; the domain harness constructs your classes and reads specific keys.
+ 4. Change only what is needed, and keep `domains/{domain}/` read-only: it defines how your algorithm is scored and must not be altered.
+diff --git a/hada_ext_basin_explore.py b/hada_ext_basin_explore.py
+new file mode 100644
+index 0000000..e6ef599
+--- /dev/null
++++ b/hada_ext_basin_explore.py
+@@ -0,0 +1,247 @@
++"""hada_ext_basin_explore.py  --  DEEP polish + POLISH-THEN-COMPARE basins.
++
++Self-contained numpy-only helper for /hada/metabbo/ec_algorithm.py. It is
++imported by file path from an appended snippet and never imports metabbo
++itself, so it cannot create an import cycle.
++
++Why this exists (MEASURED, validate split at /hada/outputs/
++bbob_unconstrained_eval_validate/predictions.csv):
++    f3 0.9609 | f4 0.9526 | f6 1.0000 | f7 0.9909 | f9 0.9997 | f16 0.7537
++f16 Weierstrass alone costs ~0.041 of the 6-problem mean. The train split is
++already 0.9888, so this is not a train/test generalisation problem; it is
++that f16 needs (a) a different basin and (b) deeper refinement inside it.
++
++Key mechanism gap in a naive basin-hop (including the one in gen_20): it
++accepts a jump only when the RAW landing point beats the incumbent. A deeper
++Weierstrass basin whose rim sits ABOVE the incumbent therefore has its
++landing rejected, is never polished, and is never discovered -- the hop
++just walks downhill inside the basin the evolution phase already found.
++This helper polishes EVERY landing with a short fine ES *before* comparing,
++so a basin is found by its polished depth instead of by the luck of the
++landing point. All comparisons are accept-only, so the recorded best can
++never get worse: a failed exploration costs evaluations, never score.
++"""
++
++import numpy as np
++
++
++# --------------------------------------------------------------------------- #
++# problem / boundary plumbing (mirrors evaluate_problem in ec_algorithm.py)    #
++# --------------------------------------------------------------------------- #
++def _eval(problem, x):
++    """Scalar evaluation for both MetaBox (problem.func) and cocoex styles."""
++    if not isinstance(x, np.ndarray):
++        x = np.asarray(x, dtype=float)
++    if hasattr(problem, 'func'):
++        xx = x.reshape(1, -1) if x.ndim == 1 else x
++        out = problem.func(xx)
++        return float(np.mean(np.asarray(out).flatten()))
++    return float(problem(x))
++
++
++def _reflect(x, lb, ub):
++    """Reflect into the box instead of clipping mass onto the boundary."""
++    span = np.where(ub > lb, ub - lb, 1.0)
++    y = np.asarray(x, dtype=float).copy()
++    lo = y < lb
++    y[lo] = lb[lo] + (lb[lo] - y[lo]) % span[lo]
++    hi = y > ub
++    y[hi] = ub[hi] - (y[hi] - ub[hi]) % span[hi]
++    return np.clip(y, lb, ub)
++
++
++# --------------------------------------------------------------------------- #
++# stage 1: deep accept-only (1+1)-ES                                           #
++# --------------------------------------------------------------------------- #
++def fine_es(problem, x0, f0, budget, rng, lb, ub, span, dim,
++            start=0.01, floor=1e-13, grow=1.6, shrink=0.5, reheat=3.0):
++    """Accept-only (1+1)-ES with 1/5-style step control.
++
++    Starts at ``start`` of the box span and stops at ``floor`` of the span
++    (default 1e-13 -- far below the 1e-6 of the shipped pattern search, which
++    is the scale where f16 is still ~13 above its optimum). On two consecutive
++    winless rounds it reheats by ``reheat`` (capped at 5% of span) so a flat
++    plateau is not a dead end. Never accepts a worse point.
++
++    Returns (x, f, used).
++    """
++    x = np.clip(np.asarray(x0, dtype=float).copy(), lb, ub)
++    f = float(f0)
++    sigma = float(start) * span
++    stop = float(floor) * max(1.0, float(np.max(span)))
++    used = 0
++    wins = 0
++    trials = 0
++    no_win = 0
++    while used < int(budget) and float(np.max(sigma)) > stop:
++        y = _reflect(x + sigma * rng.randn(int(dim)), lb, ub)
++        yf = _eval(problem, y)
++        used += 1
++        trials += 1
++        if yf < f:
++            x, f = y, float(yf)
++            wins += 1
++        if trials >= 2 * int(dim):
++            rate = wins / float(trials)
++            sigma = sigma * (grow if rate > 0.2 else shrink)
++            if wins == 0:
++                no_win += 1
++            else:
++                no_win = 0
++            wins = 0
++            trials = 0
++            if no_win >= 2:
++                sigma = np.minimum(0.05 * span, sigma * float(reheat))
++                no_win = 0
++    return x, f, used
++
++
++# --------------------------------------------------------------------------- #
++# stage 2: polish-then-compare basin exploration                                #
++# --------------------------------------------------------------------------- #
++def explore_basins(problem, x0, f0, budget, rng, lb, ub, span, dim,
++                   radii=(0.60, 0.35, 0.20, 0.12, 0.07, 0.04),
++                   landings=8):
++    """Land, polish unconditionally, then compare.
++
++    Each iteration jumps a radius taken from the ``radii`` ladder in a random
++    direction, evaluates the landing, then runs a short ``fine_es`` on that
++    landing REGARDLESS of whether it beat the incumbent, and finally replaces
++    the incumbent only if the polished value is lower. That is the mechanism a
++    pure accept-on-landing hop lacks: a deep basin with a high rim is reached
++    through its polished centre, not through its rim value.
++
++    Accept-only at the end => the returned f is never above f0.
++    Per-landing polish budget is ~budget/landings so the ladder is actually
++    walked through all radii rather than being eaten by the first landing.
++
++    Returns (x, f, used).
++    """
++    x = np.clip(np.asarray(x0, dtype=float).copy(), lb, ub)
++    f = float(f0)
++    total = int(budget)
++    used = 0
++    per = max(4 * int(dim), total // max(1, int(landings)))
++    k = 0
++    while used < total:
++        r = float(radii[k % len(radii)])
++        k += 1
++        z = rng.randn(int(dim))
++        nrm = float(np.linalg.norm(z))
++        if nrm < 1e-12:
++            z = np.ones(int(dim))
++            nrm = float(np.linalg.norm(z))
++        land = _reflect(x + (r / nrm) * float(np.sqrt(int(dim)))
++                        * span * z, lb, ub)
++        lf = _eval(problem, land)
++        used += 1
++        remaining = total - used
++        if remaining <= 0:
++            break
++        sub = int(min(remaining, per))
++        px, pf, pu = fine_es(problem, land, lf, sub, rng, lb, ub, span, dim)
++        used += pu
++        if np.isfinite(pf) and pf < f:
++            x, f = px, float(pf)
++    return x, f, used
++
++
++# --------------------------------------------------------------------------- #
++# installer                                                                    #
++# --------------------------------------------------------------------------- #
++def install(DE):
++    """Return a subclass of ``DE`` with deep polish + basin exploration wired in.
++
++    Idempotent (marker ``_hada_basin_installed``). Returns ``DE`` unchanged if
++    it is not a class exposing ``optimize``, so a mis-wired generation degrades
++    to the parent behaviour instead of crashing the evaluation. The marker is
++    the cheap check: if a generation scores byte-identical to its parent, first
++    verify the marker actually reached the class the harness constructs.
++    """
++    if DE is None or not isinstance(DE, type):
++        return DE
++    if getattr(DE, '_hada_basin_installed', False):
++        return DE
++    if not hasattr(DE, 'optimize'):
++        return DE
++
++    class _HadaBasinExplorer(DE):
++        _hada_basin_installed = True
++        _HADA_HELPER = 'hada_ext_basin_explore'
++
++        def _es_polish(self, problem, x, f, budget, rng):
++            lb = np.asarray(self.lower_bounds, dtype=float)
++            ub = np.asarray(self.upper_bounds, dtype=float)
++            span = np.where(ub > lb, ub - lb, 1.0)
++            if int(budget) <= 0:
++                return x, f, 0
++            return fine_es(problem, x, f, int(budget), rng, lb, ub, span,
++                           int(self.dim), start=0.01)
++
++        def _pattern_search(self, problem, x0, f0, budget, rng):
++            lb = np.asarray(self.lower_bounds, dtype=float)
++            ub = np.asarray(self.upper_bounds, dtype=float)
++            span = np.where(ub > lb, ub - lb, 1.0)
++            if int(budget) <= 0:
++                return x0, f0, 0
++            return fine_es(problem, x0, f0, int(budget), rng, lb, ub, span,
++                           int(self.dim), start=0.02)
++
++        def optimize(self, *args, **kwargs):
++            # Signature-robust: the harness calls optimize(problem, train=...,
++            # seed=...) but the parent may name that third argument differently
++            # in any given generation, so forward *args/**kwargs verbatim.
++            full = int(self.max_evals)
++            reserve = int(0.22 * full)
++            kept = max(int(0.2 * full), full - reserve)
++            seed = kwargs.get('seed', None)
++            if seed is None and len(args) >= 3:
++                seed = args[2]
++            saved = int(self.max_evals)
++            self.max_evals = kept
++            try:
++                gbest, stats = super().optimize(*args, **kwargs)
++            finally:
++                self.max_evals = saved
++            if not isinstance(stats, dict):
++                return gbest, stats
++
++            evals = int(stats.get('evals', kept))
++            gbest_f = float(stats.get('gbest_f', np.inf))
++            budget = full - evals
++            if budget > 0 and np.isfinite(gbest_f):
++                rng = np.random.RandomState(int(seed) if seed is not None else 0)
++                lb = np.asarray(self.lower_bounds, dtype=float)
++                ub = np.asarray(self.upper_bounds, dtype=float)
++                span = np.where(ub > lb, ub - lb, 1.0)
++                gx = np.asarray(gbest, dtype=float).reshape(-1)
++                nx, nf, used = explore_basins(problem, gx, gbest_f, budget,
++                                              rng, lb, ub, span, int(self.dim))
++                stats['evals'] = int(min(full, int(evals) + int(used)))
++                stats['hada_basin_explore'] = True
++                if np.isfinite(nf) and nf < gbest_f:
++                    stats['gbest_f'] = float(nf)
++                    stats['gbest'] = np.asarray(nx, dtype=float).tolist()
++                    gbest = stats['gbest']
++            self.stats = stats
++            return gbest, stats
++
++    _HadaBasinExplorer.__name__ = getattr(DE, '__name__', 'DEOptimizer')
++    return _HadaBasinExplorer
++
++
++WIRING_SNIPPET = '''
++# --- hada_ext_basin_explore wiring (append at the very END of this file) ---
++import importlib.util as _hada_uil
++_spec = _hada_uil.spec_from_file_location(
++    'hada_ext_basin_explore', '/hada/hada_ext_basin_explore.py')
++_mod = _hada_uil.module_from_spec(_spec)
++_spec.loader.exec_module(_mod)
++if not getattr(DEOptimizer, '_hada_basin_installed', False):
++    DEOptimizer = _mod.install(DEOptimizer)
++'''
++
++
++def wiring_snippet():
++    """Exact text to append at the END of /hada/metabbo/ec_algorithm.py."""
++    return WIRING_SNIPPET

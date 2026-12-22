@@ -1,0 +1,19 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 62bc14b..829ca82 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -505,9 +505,12 @@ class DEOptimizer:
+ # The import is guarded so the module always imports: if the helper is missing
+ # the in-file class above stays in force and evaluation never crashes.
+ try:
+-    from hada_ext_bbo2 import DEOptimizer as _ExternalDEOptimizer
++    from hada_ext_fine_polish import DEOptimizer as _ExternalDEOptimizer
+ except Exception:
+-    _ExternalDEOptimizer = None
++    try:
++        from hada_ext_bbo2 import DEOptimizer as _ExternalDEOptimizer
++    except Exception:
++        _ExternalDEOptimizer = None
+ 
+ if _ExternalDEOptimizer is not None:
+     DEOptimizer = _ExternalDEOptimizer

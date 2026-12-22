@@ -1,0 +1,17 @@
+.env
+.env.local
+.env.*.local
+.git
+.idea
+.vscode
+.claude
+*.tmp
+*.bak
+outputs/
+venv/
+venv_nat/
+.venv/
+__pycache__/
+*.py[cod]
+*.pt
+*.npz

@@ -1,0 +1,165 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index a0bbda6..42fd190 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -62,6 +62,95 @@ class DEOptimizer:
+         self.F = float(self.params.get('F', 0.5))
+         self.CR = float(self.params.get('CR', 0.5))
+ 
++    def _direction_set_polish(self, problem, x0, f0, budget, rng):
++        """Powell-style direction-set local search on the incumbent.
++
++        Moves are made in a normalized [0, 1]^dim box so the search is scale
++        invariant. Directions start as the coordinate axes and are
++        progressively replaced by accepted displacement (conjugate)
++        directions. Unlike axis-aligned coordinate search this lets the
++        refinement run along rotated ridges and curved valleys, which is where
++        f16 (Weierstrass) hides its remaining gap. Only strictly improving
++        moves are accepted, so the incumbent can never regress.
++        """
++        lb = self.lower_bounds
++        ub = self.upper_bounds
++        span = ub - lb
++        span_safe = np.where(span > 0, span, 1.0)
++        n = self.dim
++        x = np.clip(np.asarray(x0, dtype=float), lb, ub)
++        y = (x - lb) / span_safe
++        fy = float(f0)
++
++        def to_x(yv):
++            return np.clip(lb + np.clip(yv, 0.0, 1.0) * span_safe, lb, ub)
++
++        dirs = np.eye(n)
++        step = 0.1
++        used = 0
++        min_step = 1e-8
++        while used < budget and step > min_step:
++            y_begin = y.copy()
++            f_begin = fy
++            gains = []
++            for k in range(n):
++                if used >= budget:
++                    break
++                u = dirs[k]
++                gain = 0.0
++                # Probe both signs and keep the better one if either improves.
++                y_p = np.clip(y + step * u, 0.0, 1.0)
++                f_p = evaluate_problem(problem, to_x(y_p))
++                used += 1
++                if used < budget:
++                    y_m = np.clip(y - step * u, 0.0, 1.0)
++                    f_m = evaluate_problem(problem, to_x(y_m))
++                    used += 1
++                else:
++                    y_m, f_m = None, np.inf
++                if f_p <= fy and f_p <= f_m:
++                    sign, y_win, f_win = 1.0, y_p, f_p
++                elif f_m < fy:
++                    sign, y_win, f_win = -1.0, y_m, f_m
++                else:
++                    gains.append(0.0)
++                    continue
++                if f_win < fy:
++                    gain += fy - f_win
++                    y, fy = y_win, f_win
++                    # Brief expansion along the successful direction.
++                    for _ in range(2):
++                        if used >= budget:
++                            break
++                        y_next = np.clip(y + sign * step * u, 0.0, 1.0)
++                        f_next = evaluate_problem(problem, to_x(y_next))
++                        used += 1
++                        if f_next < fy:
++                            gain += fy - f_next
++                            y, fy = y_next, f_next
++                        else:
++                            break
++                gains.append(gain)
++
++            delta = y - y_begin
++            if fy < f_begin and used < budget:
++                norm = float(np.linalg.norm(delta))
++                if norm > 1e-10:
++                    new_dir = delta / norm
++                    worst = int(np.argmin(gains)) if len(gains) == n else 0
++                    dirs[worst] = new_dir
++                    # Classic Powell extra step along the fresh conjugate dir.
++                    if used < budget:
++                        y_try = np.clip(y + step * new_dir, 0.0, 1.0)
++                        f_try = evaluate_problem(problem, to_x(y_try))
++                        used += 1
++                        if f_try < fy:
++                            y, fy = y_try, f_try
++            if fy >= f_begin:
++                # The whole sweep failed to improve: shrink the poll radius.
++                step *= 0.5
++        return to_x(y), fy, used
++
+     def optimize(self, problem, x0=None, train=True, seed=None) -> Tuple[list, Dict[str, Any]]:
+         if self.controller is not None:
+             self.controller.reset({'dim': self.dim, 'lower': self.lower_bounds, 'upper': self.upper_bounds, 'max_evals': self.max_evals})
+@@ -69,6 +158,15 @@ class DEOptimizer:
+         pop_size = self.pop_size
+         lb = self.lower_bounds
+         ub = self.upper_bounds
++        span = ub - lb
++        span_safe = np.where(span > 0, span, 1.0)
++        # Reserve a slice of the evaluation budget for a final local polish.
++        # The endgame decides f16's RI score: its narrow rotated basin needs a
++        # non-axis-aligned refinement and the DE alone leaves the incumbent
++        # short of the optimum.
++        polish_budget = int(min(max(2 * self.dim, 0.05 * self.max_evals),
++                                0.12 * self.max_evals))
++        search_limit = max(pop_size, self.max_evals - polish_budget)
+         
+         effective_seed = seed if seed is not None else SEED
+         rng = np.random.RandomState(effective_seed)
+@@ -99,7 +197,7 @@ class DEOptimizer:
+         iteration = 0
+         done = False
+         
+-        while not done:
++        while not done and evals < search_limit:
+             iteration += 1
+             params = dict(self.params)
+             if self.controller is not None:
+@@ -137,7 +235,7 @@ class DEOptimizer:
+             
+             # Evaluate trial vectors
+             for i in range(pop_size):
+-                if evals >= self.max_evals:
++                if evals >= search_limit:
+                     done = True
+                     break
+                 trial_f = evaluate_problem(problem, new_pop[i])
+@@ -158,11 +256,27 @@ class DEOptimizer:
+             if self.controller is not None and train:
+                 next_obs = {'iteration': iteration, 'evals': evals, 'gbest_f': gbest_f, 
+                            'initial_gbest_f': initial_gbest_f, 'max_evals': self.max_evals}
+-                done = (evals >= self.max_evals)
++                is_done = (evals >= search_limit)
+                 if hasattr(self.controller, 'store_reward'):
+-                    self.controller.store_reward(improved, next_obs, done)
++                    self.controller.store_reward(improved, next_obs, is_done)
+             
+-            done = (evals >= self.max_evals)
++            done = (evals >= search_limit)
++
++        # Endgame: spend the reserved budget on a direction-set polish of the
++        # incumbent. Only accepted improvements are kept, so saturated problems
++        # (f3/f6/f7/f9) cannot regress, while the non-axis-aligned moves give
++        # f16 a chance to follow its rotated valleys the last stretch to the
++        # optimum.
++        if polish_budget > 0 and evals < self.max_evals:
++            remaining = self.max_evals - evals
++            budget = int(min(remaining, polish_budget))
++            if budget > 0:
++                new_gbest, new_gbest_f, used = self._direction_set_polish(
++                    problem, gbest, gbest_f, budget, rng)
++                evals += used
++                if np.isfinite(new_gbest_f) and new_gbest_f < gbest_f:
++                    gbest_f = float(new_gbest_f)
++                    gbest = np.asarray(new_gbest, dtype=float)
+ 
+         self.stats = {
+             'gbest': gbest.tolist(),

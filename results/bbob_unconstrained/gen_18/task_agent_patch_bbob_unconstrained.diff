@@ -1,0 +1,118 @@
+diff --git a/metabbo/ec_algorithm.py b/metabbo/ec_algorithm.py
+index 999e53e..245d24f 100644
+--- a/metabbo/ec_algorithm.py
++++ b/metabbo/ec_algorithm.py
+@@ -141,11 +141,17 @@ class DEOptimizer:
+         def to_x(yv):
+             return np.clip(lb + np.clip(yv, 0.0, 1.0) * span_safe, lb, ub)
+ 
++        # N6: per-direction (coordinate-wise) polish steps.  A single scalar
++        # step is simultaneously too coarse for the steep axis of an
++        # ill-conditioned ellipsoid (f3/f4) and too small for its flat axis,
++        # which is exactly how the fixed-step N1 tail paid ~0.015 on f3/f4.
++        # Each direction slot therefore carries its own magnitude and adapts
++        # it: shrink on a failed probe, grow on an accepted one.
+         dirs = np.eye(n)
+-        step = 0.1
++        steps = np.full(n, 0.1)
+         used = 0
+         min_step = 1e-8
+-        while used < budget and step > min_step:
++        while used < budget and float(np.max(steps)) > min_step:
+             y_begin = y.copy()
+             f_begin = fy
+             gains = []
+@@ -153,7 +159,9 @@ class DEOptimizer:
+                 if used >= budget:
+                     break
+                 u = dirs[k]
++                step = float(steps[k])
+                 gain = 0.0
++                improved_slot = False
+                 y_p = np.clip(y + step * u, 0.0, 1.0)
+                 f_p = evaluate_problem(problem, to_x(y_p))
+                 used += 1
+@@ -168,9 +176,12 @@ class DEOptimizer:
+                 elif f_m < fy:
+                     sign, y_win, f_win = -1.0, y_m, f_m
+                 else:
++                    # this direction failed to improve: shrink only ITS step
++                    steps[k] = max(min_step, step * 0.5)
+                     gains.append(0.0)
+                     continue
+                 if f_win < fy:
++                    improved_slot = True
+                     gain += fy - f_win
+                     y, fy = y_win, f_win
+                     for _ in range(2):
+@@ -184,6 +195,13 @@ class DEOptimizer:
+                             y, fy = y_next, f_next
+                         else:
+                             break
++                # Accepted move: grow only THIS direction's step, so a steep
++                # axis settles onto a small step while a flat axis keeps a
++                # large one instead of both sharing the slowest axis' scale.
++                # A plateau candidate leaves the step unchanged (neither the
++                # proven-good nor the proven-bad case).
++                if improved_slot:
++                    steps[k] = float(min(0.5, step * 1.2))
+                 gains.append(gain)
+ 
+             delta = y - y_begin
+@@ -193,14 +211,19 @@ class DEOptimizer:
+                     new_dir = delta / norm
+                     worst = int(np.argmin(gains)) if len(gains) == n else 0
+                     dirs[worst] = new_dir
++                    # the conjugate slot inherits the magnitude of the
++                    # displacement it came from, not the slowest axis' step
++                    steps[worst] = float(min(0.5, max(min_step, norm)))
++                    pattern_step = float(max(steps[worst], min_step))
+                     if used < budget:
+-                        y_try = np.clip(y + step * new_dir, 0.0, 1.0)
++                        y_try = np.clip(y + pattern_step * new_dir, 0.0, 1.0)
+                         f_try = evaluate_problem(problem, to_x(y_try))
+                         used += 1
+                         if f_try < fy:
+                             y, fy = y_try, f_try
+             if fy >= f_begin:
+-                step *= 0.5
++                # a whole sweep failed: shrink every direction's step
++                steps = np.maximum(min_step, steps * 0.5)
+         return to_x(y), fy, used
+ 
+     def optimize(self, problem, x0=None, train=True, seed=None) -> Tuple[list, Dict[str, Any]]:
+diff --git a/metabbo/meta_learning.py b/metabbo/meta_learning.py
+index 645c496..fb1b25a 100644
+--- a/metabbo/meta_learning.py
++++ b/metabbo/meta_learning.py
+@@ -120,7 +120,8 @@ class DiscreteDQNController(ParamController):
+         self.current_sweep_reward = 0.0
+ 
+         self.max_grad_norm = max_grad_norm
+-        self.epsilon = epsilon_start
++        self.epsilon_start = float(epsilon_start)
++        self.epsilon = float(epsilon_start)
+         self.epsilon_end = epsilon_end
+         self.epsilon_decay = epsilon_decay
+         if training:
+@@ -135,6 +136,20 @@ class DiscreteDQNController(ParamController):
+             self.load(model_path)
+ 
+     def reset(self, problem_meta: Dict[str, Any]) -> None:
++        """Start a new sweep (one problem run of the DE optimizer).
++
++        M2: per-sweep epsilon restart.  The previous code decayed epsilon
++        ONCE per training update and never restored it, so across a sweep of
++        8 train problems the later problems were trained almost fully greedily
++        and their replay data was largely the controller's own fixed choice.
++        Restarting epsilon here (and refreshing the sweep return) gives EVERY
++        problem the same explore-to-exploit curve, which is the only way the
++        learning layer can be credited with an action it did not already
++        prefer.  `epsilon_start` is kept separate from the live `epsilon` so
++        repeated calls do not drift the schedule.
++        """
++        self.epsilon = self.epsilon_start
++        self.current_sweep_reward = 0.0
+         return None
+ 
+     def _obs_to_tensor(self, observation: Dict[str, Any]) -> torch.Tensor:

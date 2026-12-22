@@ -1,0 +1,266 @@
+diff --git a/findings.md b/findings.md
+index d859885..043cae2 100644
+--- a/findings.md
++++ b/findings.md
+@@ -2,4 +2,40 @@
+ 
+ Knowledge accumulated across generations. Read this before planning changes.
+ 
+-Append a short section per generation: what was tried, what worked, what failed, and the reasoning behind each conclusion.
+\ No newline at end of file
++Append a short section per generation: what was tried, what worked, what failed, and the reasoning behind each conclusion.
++
++## Generation 1 (recorded scores)
++- gen_initial validate mean = 0.86316; gen_1 validate mean = 0.96463. (+0.101)
++- gen_1 also scored train split 0.99034 (single seed 42, so std is not
++  informative -- do not read anything into `std_score: 0.0`).
++- gen_1 validate per-problem: f6=1.0000, f9=0.9988, f4=0.9897, f7=0.9828,
++  f3=0.9798, f16=0.8367. train per-problem: f15=0.9418 is the only visible loss.
++- Mechanisms applied in gen_1 (low level): stagnation-triggered elitist multi-start
++  restart with 0.75x population shrink, plus a final coordinate pattern search on
++  the incumbent costing 5-12% of the budget. (learning layer): observation widened
++  3 -> 5 features (stall fraction, remaining gap) with a shape-tolerant
++  checkpoint loader.
++- Which change deserves credit is NOT separable from these records: both layers
++  landed in the same generation. Hypothesis, not law: f6 going 0.689 -> 1.0000
++  is most plausibly the restart (it is a multi-funnel problem) and the pattern
++  search is most plausibly what lifted f3/f7/f9. Both are worth keeping.
++- Remaining headroom is now f16 Weierstrass (0.8367) and, on train, f15 (0.9418).
++  Both are narrow/plateau basins, which axis-aligned coordinate search cannot
++  exploit. Untried next: L2 (non-axis-aligned local search: displacement-direction
++  line search or trust-region diagonal step) and L1 (IPOP-style scheduled restarts
++  with population growth instead of a single threshold restart).
++- The learning-layer change has no measured attribution yet. The DQN gets very
++  little signal: reward is binary on global-best improvement and the horizon is
++  short. Untried next: M1 (continuous log-space reward shaping) and M3 (add
++  dimension + evals fraction + population diversity to the observation).
++- Observed infrastructure issue: the `metabbo/` source in the working tree at the
++  start of generation 2 is the PRE-generation-1 version (no restarts, no pattern
++  search, `obs_dim=3`). So mechanisms recorded as applied do not automatically
++  reappear in the source a later task agent sees. Task-agent instructions now
++  require the task agent to check the source for each mechanism and restore it if
++  missing, before spending the generation on a new mechanism.
++- Also verified by reasoning (from `domains/bbob_unconstrained/dqn_de_util.py`):
++  the RI denominator is the initial population's best fitness, and the harness
++  saves the DQN checkpoint after every train problem. A controller whose `load`
++  rejects a shape-mismatched checkpoint silently starts from scratch every
++  problem, so any new observation width MUST keep a tolerant loader.
+diff --git a/hyper_agent.py b/hyper_agent.py
+index bdecc63..1b91bd4 100644
+--- a/hyper_agent.py
++++ b/hyper_agent.py
+@@ -45,6 +45,7 @@ Inputs:
+ Work:
+ 1. Read `/hada/findings.md`, the latest generation results, and the current sources.
+ 2. Decide what is holding performance back and fix it by changing the task agent, your own prompt, or a new helper file. Draw on the generation diffs and `/hada/findings.md` to see what is already covered. Both layers, the low-level search and the learning layer, must keep being explored and modified.
++2b. Verify inheritance before designing anything new: check whether the mechanisms the findings log records as applied are actually present in the CURRENT `/hada/metabbo/` source (they have been observed to be missing). If a high-value mechanism was scored but is no longer in the source, the most useful change this generation is to make the task agent restore it. Read the task agent's chat history to see whether it misunderstood an instruction, and fix that instruction.
+ 3. Apply the change with the `editor` tool: `str_replace` for an existing file, `insert` for adding lines, `create` for a brand new helper file. Reading files is not a change. Prefer several small, targeted edits over one large rewrite; a large `new_str` is the usual cause of malformed tool calls.
+ 4. Append what you learned to `/hada/findings.md`: what worked and what failed, and why you believe so, based on the recorded evaluation results. State clearly whether an observation comes from the recorded scores or is your own reasoning. One small result is not a law: write it as a hypothesis, not as a rule later generations may not test.
+ 5. Reply with:
+diff --git a/task_agent.py b/task_agent.py
+index 0b3b161..4680952 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -51,14 +51,26 @@ The files under `/hada/metabbo/`:
+ - `param_controller.py`: the abstract controller interface any learning layer must implement.
+ - `dqn_model.pt`: a saved checkpoint.
+ 
+-Explore many different designs across both layers, the low-level search and the learning layer, and modify both over time.
++You cannot execute code: you design blind and the harness trains and scores the algorithm after you finish. So make the single change you are most confident in, keep it runnable, and leave no debugging output in the algorithm.
++
++Read `/hada/hada_ext_bbob_guide.md` and `/hada/findings.md` before choosing a direction. The guide records the scoring formula, the measured per-problem scores, a ranked queue of untried mechanisms for each layer, and the hard API constraints. `findings.md` records which mechanisms earlier generations already applied (do not repeat them) and which hypotheses were wrong.
++
++Important: the algorithm is scored on problem splits it has never been tuned on (different function sets for train / validate / test). Mechanisms must be generic; hardcoding per-problem behaviour or branching on function identity is worthless and will be rejected as non-novel.
++
++Step order for this generation:
++(a) Check the CURRENT source of `metabbo/ec_algorithm.py` and `metabbo/meta_learning.py` for each mechanism the findings log records as already applied (restart/population-shrink, incumbent pattern search, 5-feature observation, tolerant loader).
++(b) If one of those mechanisms is missing from the source, your change this generation is to restore it faithfully; that is not a repeat, it is recovery. You may then add at most one further item if there is obvious room.
++(c) Otherwise pick the highest-ranked untried item from the guide queue.
++Alternate between the low-level search layer and the learning layer across generations.
+ {prev_context}
+ Rules:
+-1. Read the source code first.
++1. Read the source code first, then the guide and the findings log. If step (b) applies, `/hada/hada_ext_restore_recipe.md` contains minimal code sketches for exactly the mechanisms that need restoring; use them instead of inventing a variant.
+ 2. Apply the change with the `editor` tool: `str_replace` for an existing file, `insert` for adding lines. Reading files is not a change. Prefer several small, targeted edits over one large rewrite; a large `new_str` is the usual cause of malformed tool calls.
+-3. One coherent change; keep the code runnable and keep signatures matching their callers.
++3. One coherent change; keep the code runnable and keep signatures matching their callers. Re-read the hard API constraints in the guide before editing: the harness constructs your classes with fixed kwargs and reads specific stats keys.
+ 4. Change only what is needed, and keep `domains/{domain}/` read-only: it defines how your algorithm is scored and must not be altered.
+-5. Modify both layers over time; do not stay on one.
++5. Do not re-implement a mechanism the findings log lists as applied AND that the current source already contains; in that case pick the next untried item instead. A mechanism listed as applied but absent from the current source must be restored (see step (b) above).
++6. Never exceed `max_evals`: count an evaluation every time you call the objective, including initialization, restarts, and local-refinement steps.
++7. Modify both layers over time; do not stay on one.
+ 
+ When the change is applied, reply with:
+ <json>
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+new file mode 100644
+index 0000000..96ee66f
+--- /dev/null
++++ b/hada_ext_bbob_guide.md
+@@ -0,0 +1,109 @@
++# BBOB-Unconstrained Design Guide
++
++Read this, then `/hada/findings.md`, before choosing a direction. The findings log
++tells you which of these items has already been applied; this file tells you the
++scores and gives a ranked queue of things that have NOT been tried yet.
++
++## Scoring (do not change; fixed by the harness)
++- The algorithm is trained on the `train` split, then scored on `validate`.
++  `test` uses yet another function set, so the mechanism must generalise.
++- Per problem: RI = (initial_gbest_f - gbest_f) / (initial_gbest_f - opt_val),
++  clipped to [0, 1]. Reaching the initial population's best scores 0; reaching the
++  optimum scores 1.
++- The harness reads `gbest_f` and `initial_gbest_f` from `stats` and tracks evals.
++  `evaluate_problem` must return a scalar float and you must increment `evals` on
++  every objective call.
++- `initial_gbest_f` is the best fitness AFTER the initial population is evaluated.
++  This matters: a *weaker* initial population makes RI easier (see item L6).
++
++## Measured per-problem scores (generation 1, after restarts + pattern search)
++validate split, mean 0.9646 (initial gen was 0.8632):
++- f6 Attractive Sector: 1.0000  (was 0.689 -> fixed by restarts/pattern search)
++- f9 Rosenbrock rot.:  0.9988
++- f4 Buche-Rastrigin:  0.9897
++- f7 Step Ellipsoid:   0.9828
++- f3 Rastrigin:        0.9798  (was 0.887)
++- f16 Weierstrass:     0.8367  <- dominant remaining loss driver
++
++train split (mean 0.9903): f15 is the only visible loss at 0.9418.
++
++So: easy/quadratic shapes are solved. The bottleneck is narrow-basin,
++high-frequency multimodal problems (Weierstrass f16) plus the occasional
++step/plateau function (f15, f7).
++
++## What generation 1 applied (check the source before trusting this)
++Low level: stagnation-triggered elitist multi-start restart with population
++shrink, and a final coordinate pattern search on the incumbent (budget ~5-12%
++of evals). These are the two biggest wins measured so far.
++Learning layer: observation widened from 3 to 5 features (stagnation fraction and
++remaining-gap added), with a tolerant checkpoint loader.
++
++FIRST ACTION, always: grep the current `metabbo/ec_algorithm.py` and
++`metabbo/meta_learning.py` for each mechanism above. Patch inheritance has been
++observed to reset, so the mechanism may be missing even though it was scored.
++If it is missing, restoring it is the highest-value move and it counts as
++applying it, not as a repeat. Only if all of them are present do you spend the
++generation on a new item from the queue below.
++
++## Ranked queue of UNTRIED mechanisms
++Pick the highest item that the findings log does not mark as applied.
++
++### Low-level search layer (`ec_algorithm.py`)
++L1. Restart SCHEDULING rather than threshold-triggered restarts. Fixed-budget
++    IPOP-style schedule: restart when evals-per-restart exceeds a improving
++    budget, with population growth per restart on multimodal-looking runs.
++    Hypothesis: f16 loses because restart happens once, too late, and the new
++    population is never large enough.
++L2. Local search that is not coordinate-only. Line search along the
++    displacement (gbest - worst) direction, or a small (dim x dim) diagonal
++    gradient-free step in a trust region, or a 2-point secant per coordinate.
++    Pattern search is axis-aligned, so it stalls on rotated/narrow valleys like
++    Weierstrass and rotated Rastrigin.
++L3. Mutation strategy mixing as a FUNCTION of progress and population
++    diversity: DE/rand/1 early, DE/current-to-best/1 late, with F jitter
++    (F_i = F * (0.7 + 0.3*rand)). Current code uses one fixed rand/1 with a
++    single F/CR for the whole population.
++L4. Population initialization: Latin-hypercube or Halton instead of plain
++    uniform. Cheaper to implement, low risk; may help the f7/f15 plateau
++    functions that give the DE no gradient.
++L5. Quasi-opposition / opposition-based initialization: sample each point's
++    mirror image about the domain centre and keep the better half. Known to help
++    multimodal RI in fixed budgets.
++
++### Learning layer (`meta_learning.py`)
++M1. Reward shaping. Today the reward is binary on global-best improvement, which
++    is almost always 0 once the DE converges, exactly when the controller needed
++    to learn to change strategy. Use a continuous reward from the relative
++    improvement in log-space when finite, plus a small constant penalty per step
++    for leaving the incumbent unchanged. Keep the reward in [0,1] or slightly
++    negative-ish so it is comparable to the binary case; do not let it grow
++    unbounded.
++M2. Controller action space semantics. The controller decides F and CR; make it
++    also decide a per-generation MUTATION STYLE (rand/1 vs current-to-best) by
++    extending the action dict if you also change the caller in
++    `ec_algorithm.py`. Watch out: `step` must still return F and CR.
++M3. State truncation / normalization audit. Add dimension, evals fraction, and
++    population-diversity (fitness std or mean pairwise distance) to the
++    observation. Without dimension the controller cannot tell a d=2 problem from
++    d=20, which changes what F/CR should be.
++M4. Warmup / exploration schedule. The DQN sees very few sweeps per run with
++    epsilon decay 0.999; likely epsilon decays too slowly given the short
++    horizon. Set a per-sweep epsilon schedule so the first ~20 generations are
++    explorative and then greedy, driven by `reset()`.
++
++### Cross-cutting (both layers)
++X1. Budget accounting audit. Verify no code path counts a fitness evaluation
++    twice or misses one; an over-run silently burns budget on the wrong stage.
++
++## Hard constraints (do not break)
++- `DiscreteDQNController` constructible with kwargs `model_path`, `training`,
++  `seed`; methods `reset`, `step`, `store_reward`, `get_total_loss`,
++  `get_sweep_return`; attribute `net`; `step` returns a dict with keys `F` and `CR`
++  (floats). `save(path)` and `load(path)` must not crash when the checkpoint
++  shape does not match.
++- `DEOptimizer` constructible with `dim`, lower/upper bounds, `max_evals`,
++  `params`, `controller`, `swarm_size`; `optimize(problem, train=..., seed=...)`
++  returns `(gbest, stats)` where `stats` has keys `gbest`, `gbest_f`, `evals`,
++  `iterations`, `initial_gbest_f`.
++- `evaluate_problem` handles both MetaBox (`problem.func`, 2D input) and
++  cocoex (`problem(x)`).
+diff --git a/hada_ext_restore_recipe.md b/hada_ext_restore_recipe.md
+new file mode 100644
+index 0000000..5edb319
+--- /dev/null
++++ b/hada_ext_restore_recipe.md
+@@ -0,0 +1,51 @@
++# Recovery recipe: mechanisms scored but missing from source
++
++Generation 1 raised validate from 0.8632 to 0.9646. If these mechanisms are NOT
++in the current metabbo source, restore them first. Sketches below are minimum
++viable; adapt them to whatever the current optimize() looks like.
++
++## R1. Stagnation-triggered elitist multi-start restart
++In DEOptimizer.optimize keep a stall generation counter. Set
++stall_limit = max(8, int(30 * dim / max(1, pop_size)) + 6). Every generation where
++gbest_f did not improve, stall += 1, else stall = 0. When stall >= stall_limit
++and evals remain:
++- new_size = max(10, int(pop_size * 0.75))
++- keep the incumbent as individual 0 with its fitness, keep the best
++  max(1, new_size // 4) existing individuals, then fill the rest with either
++  gbest + randn(dim) * 0.2 * (ub - lb) (half of them) or fresh uniform samples
++- evaluate the new samples, counting each one against max_evals
++- update gbest if the new best beats it, reset stall = 0, refresh stall_limit
++
++Guard it with pop_size > 10 and evals remaining, and never exceed max_evals.
++
++## R2. Final coordinate pattern search on the incumbent
++Reserve polish_budget = int(min(max(2 * dim, 0.05 * max_evals), 0.12 * max_evals))
++and run the main DE loop only until search_limit = max(pop_size, max_evals - polish_budget).
++Then run a pattern search from gbest:
++- step = 0.1 * (ub - lb), iterate coordinates in random order
++- per coordinate try +step[d] then -step[d], clip to bounds, accept the first
++  improvement and break out of the sign loop
++- if a full coordinate sweep produced no improvement, multiply step by 0.5
++- stop when the budget is exhausted or max(step) <= 1e-6 * max(1, max(span))
++- count one eval per candidate, accept only strict improvements, return
++  (x, f_best, used)
++
++## R3. Five-feature observation + tolerant loader (meta_learning.py)
++obs = [progress, rel_improve, gbest_f_norm, stall_frac, gap_norm] where
++stall_frac = min(1, stall / max(1, stall_limit)) taken from the observation dict,
++and gap_norm = tanh(log1p(abs(init_f - gbest_f)) / 10). Instantiate
++_Net(obs_dim=5, ...). The harness saves dqn_model.pt after every train problem,
++so load() MUST tolerate width mismatch: build own = net.state_dict(), copy only
++entries whose tensor shape matches, then load_state_dict(own) and refresh
++target_net. A try/except around torch.load alone is not enough, because
++load_state_dict itself raises on the shape mismatch.
++
++## R4. Plumbing that is easy to get wrong
++- store_reward is called once per generation with next_obs and done; done should
++  be evals >= search_limit (or >= max_evals), not always False.
++- reset() must clear _last_obs / _last_action_idx and the per-sweep reward, and
++  restart epsilon if you use a per-sweep schedule; otherwise every problem after
++  the first trains with a fully decayed epsilon.
++- evals must be incremented through exactly one counter shared by initialization,
++  restarts and pattern search. Any call to evaluate_problem without evals += 1
++  silently breaks the RI budget.

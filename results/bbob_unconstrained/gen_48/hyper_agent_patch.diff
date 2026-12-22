@@ -1,0 +1,240 @@
+diff --git a/findings.md b/findings.md
+index 8fa8e89..fa0ccce 100644
+--- a/findings.md
++++ b/findings.md
+@@ -157,6 +157,61 @@ Changes this turn:
+    Step 2a's old wording ("metabbo/ is often reset to the plain baseline") stays as
+    historical context but section 2 of the guide now carries the verified correction.
+ 
++## Generation 48 (hyper-agent turn; the run is now 48 iterations, not 18)
++Recorded facts (from `outputs/generate_20261114_030528_051456/progress_info_...txt`
++and `gen_47/.../report.json`, both viewed directly):
++- The validate best history has 48 entries: 0.86316, 0.96463 x6, 0.96870 x3,
++  0.97945 x13 (indices 10-22), and **0.98798 x25 (indices 23-47)**. Best lineage
++  genids ['initial', 4, 6, 23]. So the record is gen_23's 0.98798 and the last 25
++  generations all tied it. The previous entry in this log (0.97945, indices 10-17)
++  was reading a then-truncated history; the plateau is real but 25 generations long
++  and one notch higher than recorded earlier.
++- gen_47 train report: 0.9942, per-problem f1/f2/f5/f12 = 1.0000, f8 0.9995,
++  f10 0.9931, f11 0.9902, f15 0.9708. Train is exhausted; validate is the only lever.
++- VERIFIED by viewing the current `/hada/metabbo/` sources: `ec_algorithm.py` has
++  P1 + N6 (`_direction_set_polish` per-direction `steps`) + N7 (`polish_lo_budget`/
++  `polish_hi_budget`) + M1; `meta_learning.py` has obs_dim 6 AND **M2 per-sweep
++  epsilon restart already in `reset()`**. So M1 and M2 are both spent.
++- NEW recorded failure mode, third silent-mechanism-loss shape and the first of its
++  kind: **gen_47 was a REVERT, not an addition.** Its diff rewrote `_pattern_search`
++  and `_es_polish` to a *coarser* floor (1e-6*span vs 1e-11) and justified the revert
++  by citing a "recorded polishing table in /hada/findings.md" (0.95490 fine vs
++  0.97805 coarse). That table does not exist in findings.md or in the guide -- the
++  evidence was fabricated, and the generation tied the record without adding
++  anything. Hypothesis (reasoning): the agent's need to justify a change made it
++  invent a number; forbidding fabricated citations and forbidding parameter reverts
++  should therefore both raise real novelty and stop regressions.
++
++Changes this turn:
++1. `hada_ext_bbob_guide.md`: recorded-score table rewritten to the true 48-entry
++   history (0.98798 is the record, 25-generation plateau, winning lineage
++   initial -> gen_4 -> gen_6 -> gen_23 as evidence that additive patches win); section
++   2 now states N6, N7, M1 and M2 are PRESENT so they must not be re-added; 4a marks
++   them applied; NEW section 4b-bis gives a strict 4-item priority list (M6, N8
++   diagonal preconditioning of polish directions, N9 softer non-greedy restart, M5
++   Q-spread auto-fallback) with explicit "do not propose anything else".
++2. `task_agent.py`: added THREE anti-regression rules -- (A) never revert an existing
++   mechanism (names gen_47's revert), (B) never cite a number not in the guide, (C)
++   additive only. Added an explicit "LEARNING LAYER, OWED THIS GENERATION" block
++   naming M6 because M1 and M2 are both already in the source, and rewrote the reply
++   template to require confirming what was already present and that nothing was
++   reverted.
++3. `hyper_agent.py`: step 2d/3 updated to the 0.98798 / 25-generation plateau and to
++   the M1+M2-both-present fact, and a new step 2e asks the meta-agent to check the
++   newest diff for a REVERT (parameter reset or deleted stage), the same way 2c checks
++   for silent import loss.
++
++Hypotheses (explicitly not laws):
++- H11 (reasoning): 25 tied generations at 0.98798 with a *near-saturated train* score
++  (0.9942) means the remaining loss is a handful of hard validate instances, not a
++  broad weakness. A single scalar improvement per generation is too small to see; an
++  additive mechanism that touches many instances at once (N8 preconditioning or N9
++  softer restart) is a better bet than further endgame tuning.
++- H12 (reasoning): the fabricated-citation revert suggests the agent optimises for a
++  plausible-looking diff. Forbidding invented evidence plus a fixed short queue
++  (4b-bis) should convert a wasted generation into a real one; to be tested by
++  whether the next generation's diff ADDS code rather than edits constants.
++
+ Hypotheses (explicitly not laws):
+ - H8 (reasoning from recorded facts): the 7-generation plateau at 0.97945 is caused
+   mostly by (a) mechanisms being re-added rather than extended and (b) silent import
+diff --git a/hada_ext_bbob_guide.md b/hada_ext_bbob_guide.md
+index ac16ec8..192b9a3 100644
+--- a/hada_ext_bbob_guide.md
++++ b/hada_ext_bbob_guide.md
+@@ -14,14 +14,22 @@ below are `recorded`, not guessed, unless a line says otherwise.
+   gen_4 0.96463, gen_5 0.96463, gen_6 0.96463, gen_7 0.96870 (SHADE bundle),
+   gen_8 0.96463?, gen_9 0.96463?, **gen_10 0.97945 = BEST validate ever measured**
+   (its train score was also the best ever, 0.99706, so this is not a validate-only fluke).
+-- Recorded validate best-score history, full list from
+-  `progress_info_bbob_unconstrained_validate_agent.txt` (18 entries, index 0 = initial):
+-  [0.86316, 0.96463, 0.96463, 0.96463, 0.96463, 0.96463, 0.96463, 0.96870, 0.96870,
+-   0.96870, **0.97945**, 0.97945, 0.97945, 0.97945, 0.97945, 0.97945, 0.97945, 0.97945]
+-  with best lineage genids `['initial', 10]`. So gen_10 set the record and gens 11-17 all
+-  tied it: seven consecutive generations without a measurable gain, on the SAME inherited
+-  mechanism pack. This is the plateau this generation has to break, and it is the
+-  strongest recorded signal that the pack, not the search budget, is the limit.
++- Recorded validate best-score history, CURRENT full list from
++  `progress_info_bbob_unconstrained_validate_agent.txt` (48 entries = the run's whole
++  history, index 0 = initial, last index 47 = newest generation):
++  [0.86316, 0.96463 x6, 0.96870 x3, **0.97945** x13 (indices 10-22),
++   **0.98798** x25 (indices 23-47)]
++  with best lineage genids `['initial', 4, 6, 23]` and lineage scores
++  [0.86316, 0.93362, 0.93545, 0.98798]. So the record is gen_23's 0.98798, and the
++  last 25 generations have ALL tied it -- a plateau, but at a higher level than the
++  older 0.97945 plateau this guide previously described. This is the plateau to break.
++  Note the lineage list: the winning family is initial -> gen_4 -> gen_6 -> gen_23, i.e.
++  three successive additive patches, NOT one big rewrite. That is the strongest
++  recorded evidence that increments accumulate and big rewrites do not.
++- Recorded: gen_47 (newest generation) produced train score 0.9942 (report.json) but
++  ONLY tied the validate record; its train per-problem predictions are nearly saturated
++  (f1/f2/f5/f12 = 1.0000, f8 0.9995, f10 0.9931, f11 0.9902, f15 0.9708). Train is
++  exhausted; every remaining point must come from the 6 validate problems.
+ - Recorded train scores (`report.json`, per generation): initial 0.8632, gen_1 0.9903,
+   gen_4 0.9890, gen_5 0.9856, gen_6 0.9683, gen_7 0.9921, gen_8 0.9937, gen_9 0.99534,
+   **gen_10 0.99706 = best train ever measured**, gen_17 0.9932. Train is essentially
+@@ -69,9 +77,18 @@ below are `recorded`, not guessed, unless a line says otherwise.
+   RULE: every mechanism must live INSIDE `metabbo/ec_algorithm.py` or
+   `metabbo/meta_learning.py`, and `DEOptimizer` must be defined literally in that file.
+   Never wrap the harness-constructed class in a try-import.
+-- Consequence: the first job of the task agent is to CONFIRM P1 by viewing, restore
+-  only what is genuinely missing, and spend the patch on one untried id (section 4b).
+-  Re-adding something already present burns a generation and changes nothing.
++- VERIFIED in the tree you actually inherit (checked directly, not inferred):
++  `metabbo/ec_algorithm.py` contains P1 **plus N6 and N7** -- `_direction_set_polish`
++  carries per-direction step magnitudes (N6), `polish_lo_budget`/`polish_hi_budget`
++  descent conditioning (N7), the L7 interleaved memetic triggers, the R1 elite restart,
++  R5/R6/R7 SHADE + archive + LPSR with reflection boundaries, the multi-start terminal
++  endgame, and the M1 bounded partial-credit reward.
++  `metabbo/meta_learning.py` has `obs_dim == 6` and **M2 per-sweep epsilon restart
++  ALREADY implemented in `reset()`** (it sets `self.epsilon = self.epsilon_start`).
++  So do NOT apply N6, N7, M1 or M2: they are all present.
++- Consequence: the first job of the task agent is to CONFIRM the pack by viewing,
++  restore only what is genuinely missing, and spend the patch on ONE untried id from
++  section 4b, added ON TOP of what is there. Re-adding a present id burns a generation.
+ 
+ ## 3. Restore recipes (only what is missing; apply verbatim-ish)
+ R1 Stagnation restart (present in the scored gen_1 run). Keep `stall`, reset it on a
+@@ -131,10 +148,32 @@ already applied: R1 stagnation restart, R2 terminal budget reserve, R3 learning
+ layer observation/reward/loader, R4 direction-set polish, L7 memetic trigger schedule,
+ L2 stage-split hybrid polish (gen_6), R5 SHADE current-to-pbest/1, R6 archive, R7 LPSR,
+ R8 6-dim observation (obs_dim == 6), N1 multi-start terminal endgame (3 re-seeded
+-probes), N7 descent-conditioned endgame sizing (lo 8% / hi 22% tail), M1 bounded
+-partial-credit reward, LPSR population shrink.
++probes), N6 per-direction polish step magnitudes, N7 descent-conditioned endgame
++sizing (lo 8% / hi 22% tail), M1 bounded partial-credit reward, M2 per-sweep epsilon
++restart (already in `reset()`), LPSR population shrink.
+ If one of these is missing from the source, restoring it is a legitimate patch; the
+-restore is NOT itself a novelty and must not consume the whole generation.
++restore is NOT itself a novelty and must not consume the whole generation. Nearly all
++of the above are PRESENT in the tree you inherit, so your patch is normally a pure
++ADDITION.
++
++### 4b-bis. UNTRIED and needed now (the record 0.98798 came from gen_23; nothing
++since has been additive). In strict priority order:
++1. **M6 loss-scale normalisation** (learning layer; owed) -- see 4b M6. Apply it.
++2. **N8 diagonal preconditioning of the polish directions**: `_direction_set_polish`
++   uses per-axis steps but its directions still start as the identity, so an
++   ill-conditioned ROTATED ellipsoid (f3/f4) descends along a stiff axis slowly.
++   Estimate a diagonal scale from the accepted displacement history
++   (`steps` already tracks per-axis magnitudes) and normalise the initial `dirs`
++   by it. Cheap, in-file, no API change.
++3. **N9 rank-based (non-greedy) selection for the last population**: standard DE is
++   strictly greedy, so a late bottom-quarter of the population is frozen. Restart
++   the worst 1/4 from a Gaussian around the top 1/4 when `stall == stall_limit//2`
++   (a second, softer restart in addition to R1 -- do NOT touch R1).
++4. **M5 controller ablation check**: log-free, so instead make `step()` fall back to
++   a fixed F=0.5/CR=0.1 when the network's max Q spread is below a threshold
++   (`q.max() - q.min() < 0.05`), i.e. auto-disable an uninformative controller.
++   This is safe because it can only make the controller less harmful.
++Do not propose anything else this generation.
+ 
+ **P1 = the configuration the inherited source currently implements.** Recorded:
+ validate 0.97945 (best ever), train 0.99706 (best ever) at gen_10, and the identical
+diff --git a/hyper_agent.py b/hyper_agent.py
+index b29a145..44931b7 100644
+--- a/hyper_agent.py
++++ b/hyper_agent.py
+@@ -58,7 +58,7 @@ change is an explicit instruction to keep every mechanism inside
+ `metabbo/ec_algorithm.py` and `metabbo/meta_learning.py` and to define `DEOptimizer`
+ literally there, NOT another mechanism.
+ 2d. Check the plateau before adding a mechanism. Recorded: the validate best-score
+-history is flat at 0.97945 for seven consecutive generations (indices 10-17). When the
++history is flat at 0.98798 for 25 consecutive generations (indices 23-47, record set by gen_23). When the
+ pack is saturated, an instruction that makes the task agent re-add an ingredient
+ that is ALREADY present burns a generation for zero gain. Verify the inherited
+ source yourself (view it) and tell the task agent which ids are already present so it
+diff --git a/task_agent.py b/task_agent.py
+index b1872be..24f1445 100644
+--- a/task_agent.py
++++ b/task_agent.py
+@@ -65,13 +65,27 @@ linear population size reduction (R7), stagnation restart with elites (R1),
+ interleaved direction-set memetic triggers (L7), a multi-start terminal
+ endgame (N1) whose size is conditioned on descent activity (N7), the bounded
+ partial-credit reward (M1), and the 6-component observation (`obs_dim` == 6,
+-including `pop_frac` and `stall_frac`) in BOTH files. Check each P1 ingredient
++including `pop_frac` and `stall_frac`) in BOTH files. N6 (per-direction polish step magnitudes) and M2 (per-sweep epsilon restart in `reset()`) are ALSO present -- do NOT re-add those. Check each ingredient
+ explicitly. If one is missing, restore it in the same patch. Do you NOT replace
+ the DE core wholesale with a different algorithm family: the recorded result is
+-that gen_10, whose patch introduced exactly this SHADE + endgame shape, scored
+-validate 0.97945 - the highest ever measured - and the seven generations after
+-it, which each rewrote parts of the core, never beat it. Treat the core as a
+-fixed substrate and spend your one mechanism on the endgame / learning layer.
++that gen_10 (SHADE + endgame shape) scored validate 0.97945, and that gen_23
++scored 0.98798 -- the RECORD, tied by the 25 generations after it and never beaten
++by any wholesale rewrite of the core. Treat the core as a fixed substrate and
++spend your one mechanism on the endgame / learning layer.
++
++THREE hard anti-regression rules, each learned from a recorded wasted generation:
++(A) NEVER revert an existing mechanism. gen_47 rewrote `_pattern_search` and
++    `_es_polish` back to a coarser floor and justified it with a "recorded polishing
++    table" that appears NOWHERE in the guide or findings.md -- the table was
++    fabricated and the generation only tied the record. If you think an existing
++    stage is mis-tuned, ADD a conditioned rule on top of it; never reset its
++    parameters, never delete a stage.
++(B) NEVER cite a score or per-problem number that is not written in
++    `/hada/hada_ext_bbob_guide.md`. If the number you want is not there, you do not
++    have it; do not invent it to justify a change.
++(C) Additive only: the winning lineage is initial -> gen_4 -> gen_6 -> gen_23, three
++    successive patches that each KEPT the previous mechanisms. One new mechanism per
++    generation, layered on what already works.
+ 
+ Two hard robustness rules, both learned from recorded failure:
+ (i) ALL mechanism code must live INSIDE the tracked files `metabbo/ec_algorithm.py`
+@@ -129,12 +143,25 @@ Rules:
+    keys. `evaluate_problem` must keep handling both problem styles.
+ 6. Modify both layers over time; do not stay on one.
+ 
++LEARNING LAYER, OWED THIS GENERATION: the source ALREADY has M1 (partial-credit
++reward, `store_reward` above) and ALREADY has M2 (per-sweep epsilon restart, in
++`DiscreteDQNController.reset()`). The owed change is therefore **M6 loss-scale
++normalisation**: M1's reward is a RELATIVE gain, ~1e-3 on a saturated basin, and the
++TD target uses gamma=0.99 over hundreds of steps, so Q magnitudes swamp it. Scale the
++stored reward up by a fixed factor at `store_reward` time (keep
++`current_sweep_reward` meaningful) OR switch `_train_step`'s MSE to
++`smooth_l1_loss` (Huber). Either is in-file with no API change. Do not modify the
++DQN architecture or `dqn_model.pt`.
++
+ When the change is applied, reply with a `response` field that (a) states which
+-P1 ingredients were ALREADY present in the source and which you restored, (b) names
+-the ONE new search-layer mechanism you added by its guide id, (c) names the
+-learning-layer change you made and says explicitly whether the reward in the
+-source was binary or already partial-credit BEFORE your patch, and (d) names the
+-problem you expect each to help. Later generations use this for attribution, so
++pack ingredients were ALREADY present in the source (list them) and confirms you
++restored NOTHING that was already there, (b) names the ONE new mechanism you added
++by its guide id and the exact function/stage you inserted it into, (c) names the
++learning-layer change (M6) and says explicitly whether the reward in the source was
++binary or already partial-credit and whether epsilon already restarted per sweep,
++(d) names the problem you expect each to help, and (e) confirms you reverted no
++existing mechanism's parameters and that every number you relied on is quoted in
++`/hada/hada_ext_bbob_guide.md`. Later generations use this for attribution, so
+ be specific about what you found, not just what you added:
+ <json>
+ {{"response": "Viewed both files first. P1 already present: SHADE current-to-pbest/1 with success history, archive, LPSR, restart, L7 memetic triggers, N1 multi-start endgame, N7 descent-conditioned sizing, 6-dim obs. Source reward was ALREADY partial-credit, so I applied the learning-layer id <Mx> instead. Added ONE new search-layer mechanism <new id> = <one-sentence description>, targeting <problem>. Kept all mechanism code inside ec_algorithm.py / meta_learning.py, no new modules, no try-import of DEOptimizer."}}
