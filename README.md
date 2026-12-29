@@ -16,7 +16,7 @@ BBOB-unconstrained experiment reported in the paper.
 ## Repository layout
 
 ```
-HADA-AAD/
+./
 ├── intro.png                  # HADA framework overview
 ├── Dockerfile / requirements.txt
 ├── config.py                  # seed and LLM model selection
@@ -42,16 +42,11 @@ HADA-AAD/
 
 ## Setup
 
-Clone the repository and enter the project directory.
+Clone the repository or download and extract the ZIP archive. Open a terminal
+in the project root.
 
-```bash
-git clone https://github.com/MetaEvo/HADA-AAD.git
-cd HADA-AAD
-```
-
-If you downloaded the ZIP archive, run the following commands in the
-extracted directory to create the initial commit used by HADA. Skip this
-step if you cloned the repository.
+If you downloaded the ZIP archive, create the initial Git commit used by HADA.
+Skip this step if you cloned the repository.
 
 ```bash
 git init
