@@ -12,7 +12,9 @@ import importlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from config import set_global_seed
-from domains.evaluation import evaluation_seeds, mean_prediction, prediction_values, training_epochs
+from domains.evaluation import (
+    check_evaluation, evaluate_run, evaluation_seeds, mean_prediction, training_epochs,
+)
 
 
 def run_multi_seed_eval(domain, output_dir):
@@ -118,6 +120,7 @@ def run_multi_seed_eval(domain, output_dir):
     all_seed_scores = []
     all_seed_per_problem = {}
     all_seed_predictions = []
+    failed_runs = []
     
     for seed in test_seeds:
         print(f"\n--- Testing with seed {seed} ---")
@@ -129,14 +132,10 @@ def run_multi_seed_eval(domain, output_dir):
         seed_predictions = []
         
         for row in val_dataset:
-            try:
-                inputs = format_input_dict(row)
-                result = run_de_and_score(inputs, log_fn=print, mode='test', controller=controller, seed=seed)
-                values = prediction_values(domain, result)
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Initial validation failed on {row['problem_id']}, seed {seed}"
-                ) from exc
+            values = evaluate_run(
+                run_de_and_score, format_input_dict(row), log_fn=print,
+                controller=controller, seed=seed, failed_runs=failed_runs,
+            )
             seed_scores.append(values[0])
             seed_predictions.append(values)
             all_seed_per_problem.setdefault(row['problem_id'], []).append(values[0])
@@ -148,6 +147,7 @@ def run_multi_seed_eval(domain, output_dir):
         
         print(f"[Seed {seed}] Mean Score: {seed_mean:.4f} +/- {seed_std:.4f}")
     
+    check_evaluation('validate', failed_runs, len(test_seeds) * len(val_dataset))
     # Overall results
     overall_mean = np.mean(all_seed_scores)
     overall_std = np.std(all_seed_scores)
@@ -177,6 +177,7 @@ def run_multi_seed_eval(domain, output_dir):
         'per_problem': per_problem_stats,
         'train_seed': train_seed,
         'test_seeds': test_seeds,
+        'failed_runs': failed_runs,
         'sweep_returns': sweep_returns,
         'step_losses': step_losses,
     }

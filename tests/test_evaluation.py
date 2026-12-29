@@ -9,7 +9,7 @@ from domains.bbob_constrained.dqn_de_util import (
     compute_ri_score, constraint_violation, initial_reference,
 )
 from domains.evaluation import (
-    bbob_budget, evaluation_seeds, mean_prediction, prediction_values,
+    bbob_budget, check_evaluation, evaluate_run, evaluation_seeds, mean_prediction, prediction_values,
     split_suffix, training_epochs,
 )
 from domains.metabox_mo.dqn_de_util import run_dqn_de_mo
@@ -48,11 +48,53 @@ class EvaluationTests(unittest.TestCase):
     def test_formal_and_proxy_defaults(self):
         self.assertEqual(training_epochs(['test']), 10)
         self.assertEqual(evaluation_seeds('test'), list(range(42, 52)))
-        self.assertEqual(bbob_budget(20, final=True), 100_000)
         self.assertEqual(training_epochs(['train', 'validate']), 5)
         self.assertEqual(evaluation_seeds('train'), [42])
         self.assertEqual(evaluation_seeds('validate'), list(range(42, 47)))
-        self.assertEqual(bbob_budget(20, final=False), 10_000)
+
+    def test_bbob_budget_is_independent_of_split(self):
+        for dim in (10, 20, 40):
+            self.assertEqual(bbob_budget(dim), 500 * dim)
+        self.assertEqual(bbob_budget(20, override=100_000), 100_000)
+        with self.assertRaises(ValueError):
+            bbob_budget(20, override=0)
+
+    def test_failed_run_stays_in_average_without_faking_objectives(self):
+        for domain in ('bbob_unconstrained', 'bbob_constrained'):
+            with self.subTest(domain=domain):
+                inputs = dict(domain=domain, problem_id='p', opt_val=2.0)
+                failures = []
+                runner = Mock(side_effect=RuntimeError('no result'))
+                row = evaluate_run(runner, inputs, controller=None, seed=43,
+                                   log_fn=Mock(), failed_runs=failures)
+                self.assertEqual(failures[0]['problem_id'], 'p')
+                self.assertEqual(failures[0]['seed'], 43)
+                self.assertEqual(mean_prediction([row, (0.8, 4, 12, 2)]), '0.4|4.0|12.0|2.0')
+                self.assertEqual(mean_prediction([row]), '0.0|||2.0')
+                check_evaluation('test', failures, 2)
+                with self.assertRaises(RuntimeError):
+                    check_evaluation('test', failures, 1)
+
+    def test_zero_scores_and_invalid_runs_are_distinct(self):
+        inputs = dict(domain='metabox_mo', problem_id='wfg4')
+        failures = []
+        runner = Mock(return_value=dict(score=0, hypervolume=0, n_solutions=0))
+        kwargs = dict(controller=None, seed=42, log_fn=Mock(), failed_runs=failures)
+        self.assertEqual(evaluate_run(runner, inputs, **kwargs), (0, 0, 0))
+        check_evaluation('validate', failures, 1)
+        self.assertFalse(failures)
+        runner.return_value['score'] = float('nan')
+        self.assertEqual(evaluate_run(runner, inputs, **kwargs), (0, 0, 0))
+        self.assertEqual(len(failures), 1)
+
+    def test_environment_errors_abort_evaluation(self):
+        inputs = dict(domain='bbob_unconstrained', problem_id='p')
+        failures = []
+        for error in (ImportError, FileNotFoundError, MemoryError, SyntaxError):
+            with self.subTest(error=error), self.assertRaises(error):
+                evaluate_run(Mock(side_effect=error), inputs, controller=None, seed=42,
+                             log_fn=Mock(), failed_runs=failures)
+        self.assertFalse(failures)
 
     def test_split_overrides(self):
         self.assertEqual(evaluation_seeds('test', [3], {'test': [5, 9]}), [5, 9])

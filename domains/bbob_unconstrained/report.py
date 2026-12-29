@@ -38,7 +38,8 @@ def report_bbob_unconstrained(dname):
                 f"malformed prediction for {row.get('problem_id', 'unknown')}: {pred}"
             )
         scores.append(float(parts[0]))
-        gbest_f_vals.append(float(parts[1]))
+        if parts[1]:  # No objective was observed if all seeds failed on this problem.
+            gbest_f_vals.append(float(parts[1]))
 
     total = len(df)
     if len(scores) == 0:

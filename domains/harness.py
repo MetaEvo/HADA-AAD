@@ -22,8 +22,8 @@ import pandas as pd
 from types import ModuleType, SimpleNamespace
 
 from domains.evaluation import (
-    bbob_budget, evaluation_seeds, mean_prediction, prediction_values,
-    split_suffix, training_epochs,
+    bbob_budget, check_evaluation, evaluate_run, evaluation_seeds,
+    mean_prediction, split_suffix, training_epochs,
 )
 
 
@@ -107,6 +107,7 @@ def harness(
     skip_task_agent=False,
     num_epochs=None,
     bins=5,
+    bbob_fes=None,
 ):
     # Import the domain adapter (format_input_dict / QUESTION_ID / MODEL)
     utils_module_path = f"domains.{domain}.utils"
@@ -118,6 +119,8 @@ def harness(
     eval_splits = eval_splits or [split]
     if any(name not in ('train', 'validate', 'test') for name in eval_splits):
         raise ValueError(f"Unknown evaluation split in {eval_splits}")
+    if bbob_fes is not None and domain != 'bbob_unconstrained':
+        raise ValueError("bbob_fes applies only to unconstrained BBOB")
     final = 'test' in eval_splits
     num_epochs = training_epochs(eval_splits, num_epochs)
     skip_task_agent = skip_task_agent or final
@@ -127,7 +130,7 @@ def harness(
     def evaluation_inputs(row):
         inputs = format_input_dict(row)
         if domain == 'bbob_unconstrained':
-            inputs['max_evals'] = bbob_budget(inputs['dimension'], final)
+            inputs['max_evals'] = bbob_budget(inputs['dimension'], override=bbob_fes)
         return inputs
 
     # Specify output folder
@@ -445,6 +448,7 @@ def harness(
             # Collect results for all seeds
             all_seed_predictions = []  # prediction list per seed
             all_seed_scores = []  # mean score per seed
+            failed_runs = []
             
             for seed in seeds:
                 agent.log(f"\n--- Testing with seed {seed} ---")
@@ -456,18 +460,11 @@ def harness(
                 seed_predictions = [None] * len(eval_dataset)
                 seed_scores = []
                 
-                for i, (idx, row) in enumerate(eval_dataset.iterrows()):
-                    try:
-                        inputs = evaluation_inputs(row)
-                        result = run_de_and_score(
-                            inputs, log_fn=agent.log, mode='test',
-                            controller=test_controller_base, seed=seed,
-                        )
-                        values = prediction_values(domain, result)
-                    except Exception as exc:
-                        raise RuntimeError(
-                            f"Evaluation failed on {split}, problem {row[question_id_col]}, seed {seed}"
-                        ) from exc
+                for i, (_, row) in enumerate(eval_dataset.iterrows()):
+                    values = evaluate_run(
+                        run_de_and_score, evaluation_inputs(row), log_fn=agent.log,
+                        controller=test_controller_base, seed=seed, failed_runs=failed_runs,
+                    )
                     seed_predictions[i] = values
                     seed_scores.append(values[0])
                 
@@ -478,6 +475,7 @@ def harness(
                 
                 agent.log(f"[Seed {seed}] Mean Score: {seed_mean:.4f} +/- {seed_std:.4f}")
         
+            check_evaluation(split, failed_runs, len(seeds) * len(eval_dataset))
             # Compute the mean and standard deviation over the evaluated seeds
             overall_mean = np.mean(all_seed_scores)
             overall_std = np.std(all_seed_scores)
@@ -512,10 +510,11 @@ def harness(
                 'train_seed': SEED,
                 'num_epochs': num_epochs,
                 'scores_by_seed': [[row[0] for row in rows] for rows in all_seed_predictions],
+                'failed_runs': failed_runs,
             }
             if domain == 'bbob_unconstrained':
                 multi_seed_report['fes_per_problem'] = [
-                    bbob_budget(int(dim), final) for dim in eval_dataset['dimension']
+                    bbob_budget(int(dim), override=bbob_fes) for dim in eval_dataset['dimension']
                 ]
             
             report_path = os.path.join(split_output_folder, 'multi_seed_report.json')
@@ -662,6 +661,12 @@ def main():
         help="Training epochs (10 with a test split, 5 for proxy evaluation)",
     )
     parser.add_argument(
+        "--bbob_fes",
+        type=int,
+        default=None,
+        help="Override the unconstrained BBOB budget per problem for training and evaluation",
+    )
+    parser.add_argument(
         "--bins",
         type=int,
         default=5,
@@ -710,6 +715,7 @@ def main():
         skip_task_agent=args.skip_task_agent,
         num_epochs=args.num_epochs,
         bins=args.bins,
+        bbob_fes=args.bbob_fes,
     )
 
 

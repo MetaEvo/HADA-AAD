@@ -13,7 +13,7 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
 if ShadeOptimizer is None or not issubclass(DEOptimizer, ShadeOptimizer):
     raise RuntimeError(\"Could not load the released HADA* optimizer\")"
     python -B -m domains.harness --domain bbob_unconstrained --split test \
-        --skip_task_agent --run_id scores --num_epochs 10 --seeds 42-51
+        --skip_task_agent --run_id scores --num_epochs 10 --seeds 42-51 --bbob_fes 100000
     python -B -m domains.report --domain bbob_unconstrained --split test --dname outputs/scores
 '
 echo "Results: $out/scores"
