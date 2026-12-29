@@ -128,9 +128,9 @@ def create_metabox_mo_problem(inputs: Dict) -> Optional[Any]:
     - n_obj = 5
     - k = 8 (position parameters)
     - l = 20 (distance parameters)
-    - difficulty split:
-      - train: WFG1, WFG4, WFG7
-      - test: WFG2, WFG3, WFG5, WFG6, WFG8, WFG9
+    - train: WFG1, WFG7
+    - validate: WFG2, WFG3, WFG8
+    - test: WFG4, WFG5, WFG6, WFG9
     """
     # 1. Parse the problem information from inputs
     problem_id = inputs.get('problem_id', '')
@@ -152,9 +152,7 @@ def create_metabox_mo_problem(inputs: Dict) -> Optional[Any]:
     
     # 3. Resolve the problem from the instance index
     # instance 0-8: WFG1-9
-    # train: WFG1, WFG4, WFG7 (instance 0, 3, 6)
-    # test: WFG2, WFG5, WFG8 (instance 1, 4, 7)
-    if instance >= len(wfg_classes):
+    if not 0 <= instance < len(wfg_classes):
         raise ValueError(f"instance index {instance} is out of range for WFG1-9")
     wfg_class = wfg_classes[instance]
     return PymooWFGWrapper(
@@ -210,10 +208,12 @@ def run_dqn_de_mo(problem: Any, ec_mod: Any, controller,
     # Run the DE optimization once
     gbest, stats = de_opt.optimize(problem, train=(mode == 'train'), seed=seed)
     
-    # Model saving is handled centrally by harness.py after each sweep, not here
-
-    # Collect the archive returned by the algorithm (archive_positions is a required key)
-    archive_positions = stats['archive_positions']
+    # Single-objective starting designs have no Pareto archive yet.
+    archive_positions = stats.get('archive_positions')
+    if archive_positions is None or len(archive_positions) == 0:
+        if log_fn:
+            log_fn(f"[{mode_str}] No Pareto archive, hypervolume is zero")
+        return {'score': 0.0, 'hypervolume': 0.0, 'n_solutions': 0}
 
     if log_fn:
         log_fn(f"[{mode_str}] Archive size: {len(archive_positions)}")
@@ -243,11 +243,6 @@ def run_dqn_de_mo(problem: Any, ec_mod: Any, controller,
     objectives = np.array(objectives)
 
     # Extract the Pareto front
-    if len(objectives) == 0:
-        raise ValueError(
-            "archive_positions is empty for this problem, the algorithm returned no evaluated solution"
-        )
-
     # Non-dominated sort to obtain the Pareto front
     fronts, _ = non_dominated_sort(objectives)
 

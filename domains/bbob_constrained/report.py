@@ -6,12 +6,8 @@ import math
 def report_bbob_constrained(dname):
     """Read `predictions.csv` created by the harness and produce a report.json.
 
-    The predictions file is expected at `os.path.join(dname, 'predictions.csv')`
-    with a column `prediction` containing the final gbest_f (as number or string).
-
-    Scoring:
-    - prediction format is "score|gbest_f|initial_gbest_f|opt_val"
-    - score = sigmoid(RI), where RI = (f(x0) - f(x*)) / (f(xbest) - f(x*))
+    The score field is clipped RI relative to the best feasible initial point
+    (COCO's initial solution if none is feasible). Infeasible results score zero.
     """
     import pandas as pd
 
@@ -30,7 +26,7 @@ def report_bbob_constrained(dname):
     
     for _, row in df.iterrows():
         pred = row['prediction']
-        # Parse the new format "score|gbest_f|initial_gbest_f|opt_val"
+        # score|gbest_f|initial_best|opt_val[|feasible]
         parts = str(pred).split('|')
         if len(parts) not in (4, 5):
             raise ValueError(

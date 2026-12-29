@@ -11,12 +11,6 @@ Two independent steps, selectable with --export / --eval (both by default):
 2. `--eval`: run that same patch stack inside Docker on the held-out test
    split with an explicit seed list (default 42..51) and write the score to
    `<out_dir>/<run_name>/test_eval/`.
-
-Usage:
-    python eval_gen_algorithm.py --gen_dir outputs/generate_20261111_085228_913391/gen_13
-    python eval_gen_algorithm.py --gen_dir outputs/generate_20261111_085228_913391/gen_13 --seeds 42-51
-    python eval_gen_algorithm.py --gen_dir .../gen_13 --export_only
-    python eval_gen_algorithm.py --gen_dir .../gen_13 --eval_only
 """
 
 import argparse
@@ -30,6 +24,7 @@ import tempfile
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, PROJECT_ROOT)
 
+from domains.evaluation import training_epochs
 from utils.constants import REPO_NAME
 from utils.domain_utils import get_domain_test_subset
 from utils.gl_utils import get_patch_files
@@ -351,8 +346,8 @@ def main():
     parser.add_argument(
         "--num_epochs",
         type=int,
-        default=10,
-        help="DQN training epochs before the test score (default: 10)",
+        default=None,
+        help="Training epochs (10 with test, 5 for proxy evaluation)",
     )
     parser.add_argument(
         "--train5_epochs",
@@ -398,6 +393,9 @@ def main():
     unknown = [s for s in splits if s not in ("train", "train5", "validate", "test")]
     if unknown:
         parser.error(f"unknown split(s): {unknown}")
+    if not splits:
+        parser.error("At least one split is required")
+    args.num_epochs = training_epochs(splits, args.num_epochs)
 
     epochs_for = {
         "train": args.num_epochs,
@@ -476,10 +474,12 @@ def main():
                     subset=get_domain_test_subset(domain),
                     patch_files=[],
                     copy_root_dir=merged_snapshot,
-                    seeds=seeds,
+                    split=harness_splits[0],
                     num_epochs=epochs,
                     eval_splits=harness_splits,
-                    seeds_by_split={s: split_seeds[s] for s in harness_splits},
+                    seeds_by_split={
+                        name: split_seeds[dest] for name, dest in zip(harness_splits, dest_names)
+                    },
                 )
                 staged_run = os.path.join(staging_dir, run_id)
                 staged_eval = os.path.join(staged_run, domain)
@@ -488,8 +488,8 @@ def main():
                         staged_eval if harness_split == "test"
                         else f"{staged_eval}_{harness_split}"
                     )
-                    if not os.path.isdir(staged_split):
-                        continue
+                    if not os.path.isfile(os.path.join(staged_split, "report.json")):
+                        raise FileNotFoundError(f"Missing {dest_name} report in {staged_split}")
                     dest_path = SPLIT_OUTPUT_DIR[dest_name].format(
                         test_eval_dir=test_eval_dir
                     )

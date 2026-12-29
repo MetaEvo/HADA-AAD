@@ -127,11 +127,10 @@ The final `gbest` you return is scored as follows:
 
 - RI = `(initial_best - gbest_f) / (initial_best - opt_val)`, clipped to [0, 1]
 - **A FEASIBILITY GATE COMES FIRST**: if the returned `gbest` violates the constraints (per the total-violation measure above), that problem scores **0**, regardless of its objective value. Optimizing an infeasible point is worth nothing - always end the run with a feasible `gbest` whenever feasible points were found.
-- `initial_best` (the denominator's reference) is chosen by the scorer, not by you:
-  - it is `initial_population_best` when the fittest individual of the *initial population* is feasible;
-  - otherwise it falls back to `initial_gbest_f` (the official f(x0) evaluation).
-- `initial_gbest_f` must remain the objective value of the official initial solution `x0` that the optimizer evaluated at start-up. Do NOT degrade it on purpose: a deliberately worse `initial_best` inflates the score without improving the search, and the scorer still uses `initial_population_*` to decide the reference point.
-- The budget is `max_evals = 1000 * dim` for every instance in this domain (e.g. 20000 evaluations at dim=20). Design your search so it saturates the budget without exceeding it.
+- The scorer checks every initial point and uses the lowest feasible objective as `initial_best`.
+  Only if none is feasible does the scorer evaluate COCO's official `problem.initial_solution`.
+- The total budget is `1000 * dim` (20000 at dim=20). The scorer reserves one objective
+  evaluation for that fallback. Respect the optimizer's supplied `self.max_evals`.
 
 ## NO SCORE GAMING (hard rule)
 
@@ -141,8 +140,7 @@ reported reference values is NOT progress and will not be accepted. In particula
 - pass artificially unfavourable `initial_population_positions` / `initial_population_fitness`
   (e.g. sampled far from the optimum, or from a deliberately poor region) to enlarge the
   denominator `initial_best - opt_val`;
-- degrade `initial_gbest_f`, `initial_population_best` or any other reported reference value
-  on purpose, or return a stale/wrong value for them;
+- return stale or incorrect objective values or initial positions;
 - make the initial population feasible, repaired or feasibility-biased in order to shift the
   scorer's reference point;
 - report a `gbest_f` that does not correspond to the returned `gbest`, or use a `gbest_f`
@@ -158,10 +156,9 @@ baseline. Treat any edit whose purpose is to change the reference value instead 
 as a failure of the task.
 
 ## CRITICAL Output Requirements:
-- Algorithm must return `gbest` (best FEASIBLE solution found) and, in `stats`, the keys `gbest_f`, `initial_gbest_f`, `initial_population_best`, `initial_population_positions` and `initial_population_fitness`
-- The scorer reads `stats['gbest']`, `stats['gbest_f']`, `stats['initial_gbest_f']` and the three `initial_population_*` keys; if you remove or rename them the run fails
-- `initial_population_best` is the **objective value of the fittest individual in the initial population** (taken at `argmin(initial_population_fitness)`), whether or not that individual is feasible. Do not interpret it as "best feasible of the initial population".
-- `initial_population_positions` and `initial_population_fitness` must hold the initial population as it was generated, before any generation step; the scorer re-checks the feasibility of that fittest individual through `problem.constraint(x)`.
+- Return `gbest` and a stats dictionary containing `gbest_f`, `initial_population_positions`
+  and `initial_population_fitness`. Keep the initial positions and their matching objective
+  values unchanged so the scorer can screen every point for feasibility.
 - DO NOT change `evaluate_problem(problem, x)` signature - it MUST return a **scalar float**
 - External scoring checks the feasibility of `gbest` and of the initial population through `problem.constraint(x)`, then scores the returned `gbest_f` against the known optimum.
 

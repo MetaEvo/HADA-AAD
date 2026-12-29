@@ -14,6 +14,7 @@ from utils.docker_utils import (
     safe_log,
     setup_logger,
 )
+from domains.evaluation import split_suffix, training_epochs
 from utils.domain_utils import get_domain_test_subset
 from utils.gl_utils import apply_diffs_container, setup_initial_gen
 
@@ -28,11 +29,13 @@ def run_eval(
     patch_files=None,
     copy_root_dir=None,
     seeds=None,
-    num_epochs=5,
+    num_epochs=None,
     split="test",
     eval_splits=None,
     seeds_by_split=None,
 ):
+    requested_splits = eval_splits or [split]
+    num_epochs = training_epochs(requested_splits, num_epochs)
     # Setup
     parent_output_dir = (
         os.path.join(os.getcwd(), "outputs/") if output_dir is None else output_dir
@@ -80,7 +83,6 @@ def run_eval(
         # Run harness and report
         safe_log("Evaluating the agent...")
         eval_run_id = f"{domain}_eval"
-        container_evaloutput_folder = os.path.join(container_output_folder, eval_run_id)
         command = [
             "timeout",
             "21600",  # 6h timeout
@@ -118,42 +120,18 @@ def run_eval(
             command += ["--seeds_by_split", spec]
         exec_result = container.exec_run(cmd=command, workdir=f"/{REPO_NAME}")
         log_container_output(exec_result)
-        command = [
-            "timeout",
-            "3600",  # 1h timeout
-            "python",
-            "-B",
-            "-m",
-            f"domains.report",
-            "--domain",
-            domain,
-            "--dname",
-            os.path.join(container_output_folder, eval_run_id),
-            "--split",
-            split,
-        ]
-        exec_result = container.exec_run(cmd=command, workdir=f"/{REPO_NAME}")
-        log_container_output(exec_result)
-        # Copy container outputs to local, evaluation results
-        evaloutput_folder = os.path.join(output_dir, f"{domain}/")
-        copy_from_container(
-            container,
-            source_path=container_evaloutput_folder,
-            dest_path=evaloutput_folder,
-        )
-        base_container_path = container_evaloutput_folder.rstrip('/')
-        base_local_path = evaloutput_folder.rstrip('/')
-        for split_name in ('validate', 'train'):
-            if not (eval_splits and split_name in eval_splits):
-                continue
-            container_split_path = f"{base_container_path}_{split_name}"
-            exists = container.exec_run(f"test -d {container_split_path}")
-            if exists.exit_code != 0:
-                continue
+        # The harness writes test to the base folder and suffixes other splits.
+        for name in requested_splits:
+            suffix = split_suffix(name)
+            source = os.path.join(container_output_folder, eval_run_id + suffix)
+            command = [
+                "timeout", "3600", "python", "-B", "-m", "domains.report",
+                "--domain", domain, "--dname", source, "--split", name,
+            ]
+            exec_result = container.exec_run(cmd=command, workdir=f"/{REPO_NAME}")
+            log_container_output(exec_result)
             copy_from_container(
-                container,
-                source_path=container_split_path,
-                dest_path=f"{base_local_path}_{split_name}",
+                container, source_path=source, dest_path=os.path.join(output_dir, domain + suffix),
             )
 
     finally:

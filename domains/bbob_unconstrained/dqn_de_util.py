@@ -83,7 +83,7 @@ def run_de_and_score(inputs, log_fn=print, mode='test', controller=None, seed=No
     # prepare suite filter (dimension + instance)
     dim = int(inputs.get('dimension', 10))
     inst = int(inputs.get('instance', 1))
-    max_evals = max(1000, dim * 500)
+    max_evals = int(inputs.get('max_evals', max(1000, dim * 500)))
 
     # Extract the function index from the problem_id string (e.g. f1_i1 -> 1)
     problem_id_str = inputs.get('problem_id', 'f1_i1')

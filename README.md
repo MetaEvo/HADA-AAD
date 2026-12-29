@@ -20,6 +20,7 @@ BBOB-unconstrained experiment reported in the paper.
 ├── intro.png                  # HADA framework overview
 ├── Dockerfile / requirements.txt
 ├── config.py                  # seed and LLM model selection
+├── reproduce.sh               # released HADA* evaluation
 ├── setup_initial.sh           # initial-generation evaluation
 ├── generate_loop.py           # main evolution loop
 ├── hyper_agent.py / task_agent.py / run_hyper_agent.py
@@ -37,46 +38,38 @@ BBOB-unconstrained experiment reported in the paper.
 
 * Linux with Docker, Git and GNU patch.
 * Python 3.12 (the image is built from `python:3.12-slim`).
-* The default backbone is DeepSeek-V4.1 Flash (`deepseek-flash`) via the official API at `https://api.deepseek.com`. Set `DEEPSEEK_API_KEY` in `.env`. If you change `MODEL_NAME` in `config.py`, supply the corresponding provider key instead.
+* The evolution agents use DeepSeek-V4.1 Flash (`deepseek-flash`) via the official API at `https://api.deepseek.com`. Set `DEEPSEEK_API_KEY` in `.env` for evolution only. If you change `MODEL_NAME` in `config.py`, supply the corresponding provider key instead.
 * Flash cost reports use the [published off-peak rates](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) as a fixed reference. Peak-hour charges may be higher.
 
-## Setup
+## Reproduce HADA*
 
-Clone the repository or download and extract the ZIP archive. Open a terminal
-in the project root.
-
-If you downloaded the ZIP archive, create the initial Git commit used by HADA.
-Skip this step if you cloned the repository.
+From the root of a clone or an extracted ZIP, run the following command on
+Linux with Docker. It builds the evaluation image and runs the released
+generation-23 HADA* on 20-D BBOB with 100,000 function evaluations per problem.
 
 ```bash
-git init
-git add .
-git commit -m "Initial commit"
+bash reproduce.sh
 ```
 
-From the project root, configure the environment and build the evaluation image.
+The controller trains from scratch for 10 epochs with seed 42. The final
+checkpoint is evaluated on the held-out functions with seeds 42 through 51
+under the same budget. The run uses a temporary copy of the algorithm in
+the container and requires no API key. Each run writes its predictions,
+per-seed scores and summary to a new directory under `outputs/`.
 
-```bash
-cp .env.example .env            # set your provider key in .env
-python3 -m venv venv && source venv/bin/activate
-pip install torch --index-url https://download.pytorch.org/whl/cpu
-pip install -r requirements.txt
-docker build -t hada -f Dockerfile .
-```
+## Evolution
+
+For a new search, use a Git checkout or initialize a Git history for the
+extracted ZIP. Install the CPU build of PyTorch first, then the remaining
+host dependencies from `requirements.txt`. Set up
+`.env` from `.env.example` and build the `hada:latest` image with `Dockerfile`.
+`setup_initial.sh` evaluates the initial template and `generate_loop.py`
+runs the search. The supported domains are `bbob_unconstrained`,
+`bbob_constrained` and `metabox_mo`.
 
 Use a dedicated API key for HADA. The evolution loop copies the working
 directory, including `.env`, into `outputs/`. Before sharing results, exclude
 `.env` and check the files you plan to share for credentials.
-
-## Running
-
-```bash
-bash setup_initial.sh bbob_unconstrained
-python generate_loop.py --domains bbob_unconstrained --max_generation 50 \
-    --parent_selection score_child_prop
-```
-
-`--domains` also accepts `bbob_constrained` and `metabox_mo`.
 
 ## Released experiment
 
@@ -87,26 +80,9 @@ the complete code of generation 23, the best validation candidate.
 * `gen_<n>/hyper_agent_patch.diff` — changes to agents, prompts and supporting files (48 patches).
 * `hada_star_gen23/metabbo/` — the complete code of generation 23.
 
-Generation 23 descends from `initial -> gen 4 -> gen 6 -> gen 23`. Copy its
-code over the template to use it directly:
-
-```bash
-cp results/bbob_unconstrained/hada_star_gen23/metabbo/*.py metabbo/
-```
-
-Alternatively, start from the original template and use `git apply` to apply
-the task agent patches for generations 4, 6 and 23 in that order.
-
-Run the following command to score the released algorithm on the held-out test split.
-
-```bash
-docker run --rm --network=host -v "$PWD":/hada -w /hada hada:latest bash -lc \
-  "python -m domains.harness --domain bbob_unconstrained --split test \
-   --skip_task_agent --seeds 42-51 --num_epochs 10"
-```
-
-The controller is trained by the harness at evaluation time; no fixed
-checkpoint is shipped.
+Generation 23 descends from `initial -> gen 4 -> gen 6 -> gen 23`. The
+release includes its source code. The evaluation harness trains its
+controller at run time.
 
 ## License
 

@@ -10,13 +10,7 @@ Given a HADA experiment folder and a generation id, this script:
    applies the patches with `utils.gl_utils.apply_diffs_container`, and runs
    `domains.harness` + `domains.report` with `--split test`.
 
-This is the only supported way to evaluate on the test split. The HADA
-evolution loop (generate_loop.py / setup_initial.sh) never passes
-`--split test` and therefore never reads `test_dataset.csv`.
-
-Usage:
-    python run_test_eval.py --exp_dir outputs/generate_20260901_221708_346043 --gen 12
-    python run_test_eval.py --exp_dir outputs/generate_20260901_221708_346043 --gen initial
+The HADA evolution loop does not request the held-out test split.
 """
 
 import argparse
@@ -27,6 +21,7 @@ import sys
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, PROJECT_ROOT)
 
+from domains.evaluation import evaluation_seeds, training_epochs
 from utils.constants import REPO_NAME
 from utils.domain_utils import get_domain_test_subset
 from utils.gl_utils import get_patch_files
@@ -165,6 +160,9 @@ def main():
         subset=get_domain_test_subset(domain),
         patch_files=patch_files,
         copy_root_dir=root_dir,
+        split="test",
+        num_epochs=training_epochs(["test"]),
+        seeds=evaluation_seeds("test"),
     )
 
     output_dir = os.path.join(exp_dir, "test_evals", run_id)

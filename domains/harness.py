@@ -21,6 +21,11 @@ from datetime import datetime
 import pandas as pd
 from types import ModuleType, SimpleNamespace
 
+from domains.evaluation import (
+    bbob_budget, evaluation_seeds, mean_prediction, prediction_values,
+    split_suffix, training_epochs,
+)
+
 
 def get_dataset(domain, subset=""):
     if domain not in ("bbob_unconstrained", "bbob_constrained", "metabox_mo"):
@@ -100,7 +105,7 @@ def harness(
     eval_seeds_by_split=None,
     prev_eval_path="",
     skip_task_agent=False,
-    num_epochs=5,
+    num_epochs=None,
     bins=5,
 ):
     # Import the domain adapter (format_input_dict / QUESTION_ID / MODEL)
@@ -110,14 +115,20 @@ def harness(
     question_id_col = utils_module.QUESTION_ID
     model = utils_module.MODEL
 
-    # Load TaskAgent either from a file path or an importable module path
-    TaskAgent = load_task_agent(agent_path)
+    eval_splits = eval_splits or [split]
+    if any(name not in ('train', 'validate', 'test') for name in eval_splits):
+        raise ValueError(f"Unknown evaluation split in {eval_splits}")
+    final = 'test' in eval_splits
+    num_epochs = training_epochs(eval_splits, num_epochs)
+    skip_task_agent = skip_task_agent or final
+    if not skip_task_agent:
+        TaskAgent = load_task_agent(agent_path)
 
-    # bbob-domain harness runs every requested split inside a single process so
-    # that the task agent edits the code once and the DQN is trained once. The
-    # legacy single-split contract stays intact for every other domain.
-    if eval_splits is None:
-        eval_splits = [split]
+    def evaluation_inputs(row):
+        inputs = format_input_dict(row)
+        if domain == 'bbob_unconstrained':
+            inputs['max_evals'] = bbob_budget(inputs['dimension'], final)
+        return inputs
 
     # Specify output folder
     if resume_from:
@@ -148,8 +159,6 @@ def harness(
 
     # Get dataset
     dataset = get_dataset(domain=domain, subset=subset)
-    if num_samples > 0:
-        dataset = dataset[:num_samples]
 
     # First let the task agent modify the code once, then train the DQN, then
     # evaluate.  When replaying an already-recorded generation
@@ -268,11 +277,7 @@ def harness(
         train_dataset = dataset[dataset['split'] == 'train'].copy()
         val_dataset = dataset[dataset['split'] == 'validate'].copy()
         log_to_generate(f"Train dataset size: {len(train_dataset)}, Validate dataset size: {len(val_dataset)}")
-        # num_samples slices the dataset from the top, so a small slice can
-        # contain no 'validate' rows. Only the training split is mandatory:
-        # without it the DQN cannot be fitted. A split that ended up empty is
-        # skipped in the evaluation loop below.
-        if train_dataset.empty and 'train' in eval_splits:
+        if train_dataset.empty:
             raise ValueError(f"dataset.csv for domain '{domain}' contains no 'train' rows")
 
         # Import the correct dqn_de_util for this domain
@@ -283,7 +288,7 @@ def harness(
         else:
             from domains.metabox_mo.dqn_de_util import run_de_and_score
         
-        # Step 1: train the DQN model on the training set (seed=42 epochs)
+        # Fit once on the entire training split, even for a partial evaluation.
         agent.log(f"\n=== Training DQN on {len(train_dataset)} training functions (seed=42) ===")
         
         # Locate the gen_N directory
@@ -333,22 +338,20 @@ def harness(
 
             for _, row in train_dataset.iterrows():
                 try:
-                    inputs = format_input_dict(row)
+                    inputs = evaluation_inputs(row)
                     # Training mode: run_de_and_score updates the DQN model
                     result = run_de_and_score(inputs, log_fn=agent.log, mode='train', controller=shared_controller, seed=SEED)
 
                     # Collect training data
-                    if isinstance(result, dict):
-                        n_problems += 1
-                        # Update shared controller from result
-                        if result.get('controller') is not None:
-                            shared_controller = result['controller']
-                except Exception as e:
-                    error_msg = f"[TRAIN] Epoch {epoch + 1} failed: {e}"
-                    agent.log(error_msg)
-                    import traceback
-                    agent.log(f"Traceback: {traceback.format_exc()}")
-                    continue
+                    if not isinstance(result, dict):
+                        raise ValueError("Missing training result")
+                    n_problems += 1
+                    if result.get('controller') is not None:
+                        shared_controller = result['controller']
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Training failed at epoch {epoch + 1}, problem {row[question_id_col]}"
+                    ) from exc
 
             # Save model after each epoch
             if model_path:
@@ -409,10 +412,6 @@ def harness(
             print(f"[{domain}] Loss curve saved to {plot_path2}")
         
         # Step 2: evaluate every requested split against the single trained model.
-        # Training only needs seed 42 to fit the DQN; a 5-seed estimate on the
-        # training split carries no decision value, because the training split
-        # is already what the DQN was optimised against. Report a single-seed
-        # run there and reserve the 5-seed estimate for validate.
         for split in eval_splits:
             # Select the evaluation split: evolution only uses train/validate;
             # test is reserved for the standalone final evaluation (run_eval.py)
@@ -424,33 +423,24 @@ def harness(
                 eval_dataset = val_dataset
             else:
                 raise ValueError(f"Unsupported split '{split}' for domain '{domain}'")
+            if num_samples > 0:
+                eval_dataset = eval_dataset.iloc[:num_samples]
             if eval_dataset.empty:
-                agent.log(
-                    f"Skipping split '{split}': no rows left after num_samples={num_samples}"
-                )
-                continue
+                raise ValueError(f"No problems for split '{split}' in domain '{domain}'")
             agent.log(f"Evaluating on split '{split}' with {len(eval_dataset)} problems")
 
-            # Each split writes its own artifacts. validate and train always
-            # get their own suffixed folders so their predictions and reports
-            # never clobber the test artifacts stored in the base folder.
-            if split == 'validate':
-                split_output_folder = f"{output_folder}_validate"
-            elif split == 'train':
-                split_output_folder = f"{output_folder}_train"
-            else:
-                split_output_folder = output_folder
+            split_output_folder = output_folder + split_suffix(split)
             split_output_path = os.path.join(split_output_folder, "predictions.csv")
             os.makedirs(split_output_folder, exist_ok=True)
 
-            split_seeds = list(eval_seeds) if eval_seeds else list(range(42, 47))
-            if eval_seeds_by_split and eval_seeds_by_split.get(split):
-                split_seeds = list(eval_seeds_by_split[split])
-            seeds = [SEED] if split == 'train' else split_seeds
+            seeds = evaluation_seeds(split, eval_seeds, eval_seeds_by_split)
             agent.log(f"\n=== Evaluating on {len(eval_dataset)} {split} functions with seeds {seeds} ===")
         
             # Load the trained model (a single shared model)
             test_controller_base = meta_mod.DiscreteDQNController(model_path=model_path, training=False, seed=SEED, bins=bins)
+            if final and hasattr(shared_controller, 'net'):
+                # Use the exact final online weights even for tolerant checkpoint loaders.
+                test_controller_base.net.load_state_dict(shared_controller.net.state_dict(), strict=True)
             
             # Collect results for all seeds
             all_seed_predictions = []  # prediction list per seed
@@ -468,32 +458,18 @@ def harness(
                 
                 for i, (idx, row) in enumerate(eval_dataset.iterrows()):
                     try:
-                        inputs = format_input_dict(row)
-                        # Test mode: evaluate only, no training
-                        result = run_de_and_score(inputs, log_fn=agent.log, mode='test', controller=test_controller_base, seed=seed)
-                        # Convert the result into the string format for storage
-                        if isinstance(result, dict):
-                            if domain == "metabox_mo":
-                                prediction_str = f"{result.get('score', 0.0)}|{result.get('hypervolume', 0.0)}|{result.get('n_solutions', 0)}"
-                            elif domain == "bbob_unconstrained":
-                                prediction_str = f"{result.get('score', 0.0)}|{result.get('gbest_f', 0.0)}|{result.get('initial_gbest_f', 0.0)}|{result.get('opt_val', 0.0)}"
-                            else:
-                                prediction_str = f"{result.get('score', 0.0)}|{result.get('gbest_f', 0.0)}|{result.get('initial_best', 0.0)}|{result.get('opt_val', 0.0)}"
-                            score = result.get('score', 0.0)
-                        else:
-                            prediction_str = str(result)
-                            score = 0.0
-                        
-                        seed_predictions[i] = prediction_str
-                        seed_scores.append(score)
-                    except Exception as e:
-                        error_msg = f"[EVAL] Problem {idx} failed: {e}"
-                        agent.log(error_msg)
-                        import traceback
-                        agent.log(f"Traceback: {traceback.format_exc()}")
-                        seed_predictions[i] = f"ERROR: {e}"
-                        seed_scores.append(0.0)
-                        continue
+                        inputs = evaluation_inputs(row)
+                        result = run_de_and_score(
+                            inputs, log_fn=agent.log, mode='test',
+                            controller=test_controller_base, seed=seed,
+                        )
+                        values = prediction_values(domain, result)
+                    except Exception as exc:
+                        raise RuntimeError(
+                            f"Evaluation failed on {split}, problem {row[question_id_col]}, seed {seed}"
+                        ) from exc
+                    seed_predictions[i] = values
+                    seed_scores.append(values[0])
                 
                 seed_mean = np.mean(seed_scores)
                 seed_std = np.std(seed_scores)
@@ -514,38 +490,11 @@ def harness(
             
             # Compute the mean and standard deviation per problem
             per_problem_predictions = []
-            for idx in range(len(eval_dataset)):
-                problem_scores = []
-                for seed_preds in all_seed_predictions:
-                    pred_str = seed_preds[idx]
-                    if pred_str and not pred_str.startswith('ERROR'):
-                        parts = str(pred_str).split('|')
-                        if len(parts) < 1:
-                            raise ValueError(f"malformed prediction '{pred_str}' for problem {idx}")
-                        problem_scores.append(float(parts[0]))
-                    else:
-                        problem_scores.append(0.0)
-                
-                if len(problem_scores) > 0:
-                    prob_mean = np.mean(problem_scores)
-                    prob_std = np.std(problem_scores)
-                    # Keep the first seed's prediction layout but replace the score with the mean
-                    first_pred = all_seed_predictions[0][idx]
-                    if first_pred and not first_pred.startswith('ERROR'):
-                        parts = str(first_pred).split('|')
-                        if len(parts) < 2:
-                            # A candidate that returns only "0.0" has no
-                            # archive/hypervolume; score it as zero instead of
-                            # aborting the whole generation.
-                            avg_pred = f"{prob_mean:.4f}|0.0|0.0"
-                        else:
-                            avg_pred = "|".join([f"{prob_mean:.4f}"] + parts[1:])
-                    else:
-                        avg_pred = f"{prob_mean:.4f}"
-                    
-                    per_problem_predictions.append(avg_pred)
-                    agent.log(f"  Problem {idx}: {prob_mean:.4f} +/- {prob_std:.4f}")
-            
+            for idx, rows in enumerate(zip(*all_seed_predictions, strict=True)):
+                per_problem_predictions.append(mean_prediction(rows))
+                scores = [row[0] for row in rows]
+                agent.log(f"  Problem {idx}: {np.mean(scores):.4f} +/- {np.std(scores):.4f}")
+
             # Save predictions.csv (using the evaluated seeds' average score)
             dataset = eval_dataset.copy().reset_index(drop=True)
             if 'split' in dataset.columns:
@@ -560,7 +509,14 @@ def harness(
                 'overall_std_score': float(overall_std),
                 'per_seed_means': [float(s) for s in all_seed_scores],
                 'seeds': seeds,
+                'train_seed': SEED,
+                'num_epochs': num_epochs,
+                'scores_by_seed': [[row[0] for row in rows] for rows in all_seed_predictions],
             }
+            if domain == 'bbob_unconstrained':
+                multi_seed_report['fes_per_problem'] = [
+                    bbob_budget(int(dim), final) for dim in eval_dataset['dimension']
+                ]
             
             report_path = os.path.join(split_output_folder, 'multi_seed_report.json')
             with open(report_path, 'w') as f:
@@ -691,7 +647,7 @@ def main():
         "--seeds",
         type=str,
         default="",
-        help="Comma-separated (or 'start-end') seed list for non-train splits; defaults to 42..46",
+        help="Evaluation seeds for non-train splits (validate: 42-46, test: 42-51)",
     )
     parser.add_argument(
         "--seeds_by_split",
@@ -702,8 +658,8 @@ def main():
     parser.add_argument(
         "--num_epochs",
         type=int,
-        default=5,
-        help="DQN training epochs per generation; defaults to 5",
+        default=None,
+        help="Training epochs (10 with a test split, 5 for proxy evaluation)",
     )
     parser.add_argument(
         "--bins",
@@ -749,6 +705,7 @@ def main():
         split=args.split,
         eval_splits=eval_splits,
         eval_seeds=eval_seeds,
+        eval_seeds_by_split=eval_seeds_by_split,
         prev_eval_path=args.prev_eval_path,
         skip_task_agent=args.skip_task_agent,
         num_epochs=args.num_epochs,

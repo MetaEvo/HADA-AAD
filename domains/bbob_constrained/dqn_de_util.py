@@ -26,41 +26,50 @@ def load_opt_vals():
     return opt_vals
 
 
-def constraint_violation(problem, x):
-    """Total constraint violation sum(max(0, g_i(x))).
+FEASIBILITY_TOL = 1e-10
 
-    Uses the same measure as the optimizer's feasibility screening so the
-    scorer and the algorithm agree on which points count as feasible.
-    Returns 0.0 when the problem exposes no constraint API or raises.
-    """
-    try:
-        g = problem.constraint(x)
-    except Exception:
-        return 0.0
-    if g is None:
-        return 0.0
-    g = np.asarray(g, dtype=float).flatten()
-    if g.size == 0:
-        return 0.0
-    return float(np.sum(np.maximum(0.0, g)))
+
+def constraint_violation(problem, x):
+    """Sum positive violations. An invalid constraint evaluation is an error."""
+    if not np.isfinite(x).all():
+        raise ValueError("Non-finite candidate position")
+    g = np.asarray(problem.constraint(x), dtype=float).ravel()
+    if not g.size or not np.isfinite(g).all():
+        raise ValueError("Missing or non-finite constraint values")
+    return float(np.maximum(g, 0.0).sum())
+
+
+def initial_reference(problem, positions, fitness):
+    """Return the best feasible initial objective, or COCO's feasible fallback."""
+    positions = np.asarray(positions, dtype=float)
+    fitness = np.asarray(fitness, dtype=float)
+    if (positions.ndim != 2 or not len(positions) or
+            positions.shape[1] != problem.dimension or fitness.shape != (len(positions),)):
+        raise ValueError("Invalid initial population or mismatched fitness array")
+
+    feasible = [f for x, f in zip(positions, fitness)
+                if constraint_violation(problem, x) <= FEASIBILITY_TOL]
+    if feasible:
+        if not np.isfinite(feasible).all():
+            raise ValueError("Non-finite initial objective")
+        return float(min(feasible))
+
+    x0 = np.asarray(problem.initial_solution, dtype=float)
+    if x0.shape != (problem.dimension,) or constraint_violation(problem, x0) > FEASIBILITY_TOL:
+        raise ValueError("Expected a feasible COCO initial solution")
+    f0 = float(problem(x0))
+    if not math.isfinite(f0):
+        raise ValueError("Non-finite objective at COCO's initial solution")
+    return f0
 
 
 def compute_ri_score(initial_gbest_f, gbest_f, opt_val, is_feasible=True):
-    """Compute score = (initial_best - best) / (initial_best - opt).
-
-    For constrained problems:
-    - if the final solution is infeasible (is_feasible=False), the score is 0
-    - if the final solution is feasible, score = (initial_best - best) / (initial_best - opt)
-    - if opt_val is None, use (initial_best - best) / max(abs(initial_best), 1e-12) instead
-    """
+    """Relative improvement from the feasible reference, clipped to [0, 1]."""
     if not is_feasible:
         return 0.0
-    
-    if opt_val is None:
-        denom = max(abs(initial_gbest_f), 1e-12)
-        score = (initial_gbest_f - gbest_f) / denom
-        return max(0.0, min(1.0, score))
-    
+    if opt_val is None or not all(map(math.isfinite, (initial_gbest_f, gbest_f, opt_val))):
+        raise ValueError("Constrained RI requires finite objective and optimum values")
+
     if abs(initial_gbest_f - opt_val) < 1e-12:
         return 1.0 if gbest_f <= opt_val + 1e-12 else 0.0
     
@@ -79,7 +88,7 @@ def run_de_and_score(inputs, log_fn=print, mode='test', controller=None, seed=No
         controller: optional external controller (shared across problems)
     
     Returns:
-        prediction (string) in format "score|gbest_f|initial_gbest_f|opt_val"
+        dict with a test prediction "score|gbest_f|initial_best|opt_val|is_feasible"
     """
     # lazy import cocoex and DE module from metabbo
     import cocoex
@@ -129,16 +138,20 @@ def run_de_and_score(inputs, log_fn=print, mode='test', controller=None, seed=No
     # pick the matching problem from the suite
     problem = next(iter(suite))
 
-    # run DE algorithm using DEOptimizer to get stats
-    de_opt = ec_mod.DEOptimizer(problem.dimension, getattr(problem, 'lower_bounds', None), getattr(problem, 'upper_bounds', None), max_evals, params={'F': 0.5, 'CR': 0.5}, controller=controller, swarm_size=50)
+    # Reserve one objective call for the fallback. Constraint checks cost no FEs.
+    de_opt = ec_mod.DEOptimizer(
+        problem.dimension, getattr(problem, 'lower_bounds', None),
+        getattr(problem, 'upper_bounds', None), max_evals - 1,
+        params={'F': 0.5, 'CR': 0.5}, controller=controller, swarm_size=50,
+    )
     # Train mode updates the DQN model; test mode only uses it
     gbest, stats = de_opt.optimize(problem, train=(mode == 'train'), seed=seed)
-    gbest_f = stats['gbest_f']
-    official_initial_f = stats['initial_gbest_f']  # f(x0), the official initial solution
-    initial_population_best = stats['initial_population_best']
-    initial_population_positions = stats['initial_population_positions']
-    initial_population_fitness = stats['initial_population_fitness']
-    
+    gbest_f = float(stats['gbest_f'])
+    initial_best = initial_reference(
+        problem, stats['initial_population_positions'], stats['initial_population_fitness']
+    )
+    is_feasible = constraint_violation(problem, np.asarray(gbest, dtype=float)) <= FEASIBILITY_TOL
+
     # In train mode save the model (only when the controller is created internally)
     if mode == 'train' and controller is not None and hasattr(controller, 'net'):
         import torch
@@ -146,37 +159,7 @@ def run_de_and_score(inputs, log_fn=print, mode='test', controller=None, seed=No
         torch.save(controller.net.state_dict(), model_path)
         log_fn(f"[TRAIN] Model saved to {model_path}")
 
-    # Check the feasibility of the returned best solution.
-    # cocoex bbob-constrained API:
-    # - problem(x) returns only the objective value (float)
-    # - problem.constraint(x) returns the constraint array (numpy.ndarray)
-    # A solution is feasible when every constraint value is <= 0
     mode_str = "TRAIN" if mode == 'train' else "TEST"
-    
-    # Check whether the best initial-population solution is feasible
-    initial_population_feasible = False
-    if initial_population_positions and initial_population_fitness:
-        # Index of the fittest particle in the initial population
-        best_idx = int(np.argmin(initial_population_fitness))
-        best_initial_x = np.array(initial_population_positions[best_idx], dtype=float)
-
-        initial_population_feasible = constraint_violation(problem, best_initial_x) <= 1e-10
-    
-    # If the best initial-population solution is infeasible, use the official initial solution
-    if initial_population_feasible:
-        initial_best = initial_population_best
-        log_fn(f"[{mode_str}] f{problem_id} Initial population best is feasible: {initial_best:.6f}")
-    else:
-        initial_best = official_initial_f
-        log_fn(f"[{mode_str}] f{problem_id} Initial population infeasible, using official initial solution: {initial_best:.6f}")
-    
-    # A solution is scored only when it satisfies every constraint
-    x = np.array(gbest, dtype=float)
-    is_feasible = constraint_violation(problem, x) <= 1e-10
-    if not is_feasible:
-        gbest_f = initial_best
-        log_fn(f"[{mode_str}] f{problem_id} gbest violates constraints, using initial solution")
-    
     log_fn(f"[{mode_str}] f{problem_id} Final solution: feasible={is_feasible}, f={gbest_f}")
 
     # Compute the score (based on the best feasible solution)
@@ -213,7 +196,7 @@ def run_de_and_score(inputs, log_fn=print, mode='test', controller=None, seed=No
             'controller': controller
         }
     
-    # Format "score|gbest_f|initial_best|opt_val" so report.py can parse it
+    # Include feasibility separately from the returned objective.
     prediction = f"{score}|{gbest_f}|{initial_best}|{opt_val}|{int(is_feasible)}"
 
     return {

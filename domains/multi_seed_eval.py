@@ -1,5 +1,5 @@
 """
-Multi-seed evaluation of the initial DQN-DE template on BBOB-unconstrained.
+Multi-seed evaluation of the initial DQN-DE template.
 Trains on the training functions with seed 42, then tests the trained model
 on the validation functions over seeds 42-46.
 """
@@ -12,6 +12,7 @@ import importlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from config import set_global_seed
+from domains.evaluation import evaluation_seeds, mean_prediction, prediction_values, training_epochs
 
 
 def run_multi_seed_eval(domain, output_dir):
@@ -45,10 +46,12 @@ def run_multi_seed_eval(domain, output_dir):
     
     train_dataset = [row for row in dataset if row.get('split') == 'train']
     val_dataset = [row for row in dataset if row.get('split') == 'validate']
+    if not train_dataset or not val_dataset:
+        raise ValueError(f"Missing initial training or validation data for {domain}")
     
     train_seed = 42
-    test_seeds = list(range(42, 47))
-    num_sweeps = 5
+    test_seeds = evaluation_seeds('validate')
+    num_sweeps = training_epochs(['validate'])
     
     print(f"\n{'='*60}")
     print(f"Multi-seed evaluation for {domain}")
@@ -89,15 +92,14 @@ def run_multi_seed_eval(domain, output_dir):
                 inputs = format_input_dict(row)
                 result = run_de_and_score(inputs, log_fn=print, mode='train', controller=controller, seed=train_seed)
                 
-                if isinstance(result, dict):
-                    score = result.get('score', 0.0)
-                    sweep_return += score
-                    n_problems += 1
-                    if result.get('controller') is not None:
-                        controller = result['controller']
-            except Exception as e:
-                print(f"  ERROR on problem {row.get('problem_id')}: {e}")
-                continue
+                sweep_return += result['score']
+                n_problems += 1
+                if result.get('controller') is not None:
+                    controller = result['controller']
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Initial training failed on {row['problem_id']}, sweep {sweep + 1}"
+                ) from exc
         
         sweep_loss = controller.get_total_loss()
         sweep_returns.append(sweep_return)
@@ -130,30 +132,14 @@ def run_multi_seed_eval(domain, output_dir):
             try:
                 inputs = format_input_dict(row)
                 result = run_de_and_score(inputs, log_fn=print, mode='test', controller=controller, seed=seed)
-                
-                if isinstance(result, dict):
-                    score = result.get('score', 0.0)
-                    seed_scores.append(score)
-                    
-                    if domain == "metabox_mo":
-                        pred_str = f"{result.get('score', 0.0)}|{result.get('hypervolume', 0.0)}|{result.get('n_solutions', 0)}"
-                    elif domain == "bbob_unconstrained":
-                        pred_str = f"{result.get('score', 0.0)}|{result.get('gbest_f', 0.0)}|{result.get('initial_gbest_f', 0.0)}|{result.get('opt_val', 0.0)}"
-                    else:
-                        pred_str = f"{result.get('score', 0.0)}|{result.get('gbest_f', 0.0)}|{result.get('initial_best', 0.0)}|{result.get('opt_val', 0.0)}"
-                    seed_predictions.append(pred_str)
-                    
-                    pid = row.get('problem_id', 'unknown')
-                    if pid not in all_seed_per_problem:
-                        all_seed_per_problem[pid] = []
-                    all_seed_per_problem[pid].append(score)
-                else:
-                    seed_scores.append(0.0)
-                    seed_predictions.append(str(result))
-            except Exception as e:
-                print(f"  ERROR on problem {row.get('problem_id')}: {e}")
-                seed_scores.append(0.0)
-                seed_predictions.append(f"ERROR: {e}")
+                values = prediction_values(domain, result)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Initial validation failed on {row['problem_id']}, seed {seed}"
+                ) from exc
+            seed_scores.append(values[0])
+            seed_predictions.append(values)
+            all_seed_per_problem.setdefault(row['problem_id'], []).append(values[0])
         
         seed_mean = np.mean(seed_scores)
         seed_std = np.std(seed_scores)
@@ -195,42 +181,10 @@ def run_multi_seed_eval(domain, output_dir):
         'step_losses': step_losses,
     }
     
-    report_path = os.path.join(output_dir, 'report.json')
     os.makedirs(output_dir, exist_ok=True)
-    with open(report_path, 'w') as f:
-        json.dump(report, f, indent=2)
-    
-    print(f"\nReport saved to {report_path}")
-    
-    # Save predictions.csv (average across seeds)
-    expected_parts = 3 if domain == "metabox_mo" else 4
-    avg_predictions = []
-    for idx in range(len(val_dataset)):
-        seed_parts = []
-        for seed_preds in all_seed_predictions:
-            if idx >= len(seed_preds):
-                raise ValueError(
-                    f"seed prediction list too short for problem index {idx}"
-                )
-            pred_str = seed_preds[idx]
-            if pred_str.startswith('ERROR'):
-                raise ValueError(f"problem index {idx} failed in a seed: {pred_str}")
-            parts = str(pred_str).split('|')
-            if len(parts) != expected_parts:
-                raise ValueError(
-                    f"malformed prediction '{pred_str}' for problem index {idx}, "
-                    f"expected {expected_parts} fields for domain '{domain}'"
-                )
-            seed_parts.append([float(p) for p in parts])
-
-        averaged = np.mean(np.array(seed_parts), axis=0)
-
-        if domain == "metabox_mo":
-            avg_pred = f"{averaged[0]}|{averaged[1]}|{int(round(averaged[2]))}"
-        else:
-            avg_pred = "|".join(str(v) for v in averaged)
-
-        avg_predictions.append(avg_pred)
+    avg_predictions = [
+        mean_prediction(rows) for rows in zip(*all_seed_predictions, strict=True)
+    ]
     
     # Write predictions.csv
     predictions_path = os.path.join(output_dir, 'predictions.csv')
@@ -242,6 +196,11 @@ def run_multi_seed_eval(domain, output_dir):
             out_row = {k: row.get(k, '') for k in fieldnames if k != 'prediction'}
             out_row['prediction'] = pred
             writer.writerow(out_row)
+
+    report_path = os.path.join(output_dir, 'report.json')
+    with open(report_path, 'w') as f:
+        json.dump(report, f, indent=2)
+    print(f"Report saved to {report_path}")
     
     print(f"Predictions saved to {predictions_path}")
     

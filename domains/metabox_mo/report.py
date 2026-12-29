@@ -18,7 +18,7 @@ def _parse_prediction(row):
             f"malformed prediction for {row.get('problem_id', 'unknown')}: "
             f"'{row['prediction']}', expected '{PREDICTION_FORMAT}'"
         )
-    return float(parts[0]), float(parts[1]), int(float(parts[2]))
+    return float(parts[0]), float(parts[1]), float(parts[2])
 
 
 def generate_report(output_dir: str, predictions: pd.DataFrame, mode: str = 'train') -> str:
